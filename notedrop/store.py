@@ -41,20 +41,25 @@ KIND_SET = frozenset(KINDS)
 OPEN_KINDS = frozenset({"question", "blocker"})
 HIGHLIGHT_KINDS = frozenset({"decision", "handoff", "closeout"})
 
-FIELDS = {
-    "v",
-    "id",
-    "session",
-    "ts",
-    "from",
-    "to",
-    "thread",
-    "in_reply_to",
-    "kind",
-    "subject",
-    "refs",
-    "body",
-}
+FIELDS_V1 = {"v", "id", "session", "ts", "from", "to", "thread", "in_reply_to", "body"}
+FIELDS_V2 = FIELDS_V1 | {"kind", "subject", "refs"}
+
+
+def message_recipients(message) -> list[str]:
+    to = message["to"]
+    return [to] if isinstance(to, str) else list(to)
+
+
+def message_kind(message) -> str:
+    return message.get("kind", "note")
+
+
+def message_subject(message) -> str | None:
+    return message.get("subject")
+
+
+def message_refs(message) -> list[str]:
+    return list(message.get("refs", ()))
 
 
 def uuid7_hex(ts_ms: int | None = None) -> str:
@@ -177,34 +182,41 @@ def idempotency_key(value):
 
 
 def deterministic_key_id(session: str, sender: str, key: str) -> str:
-    payload = f"notedrop:v1:key\x00{session}\x00{sender}\x00{key}".encode("utf-8")
+    payload = f"notedrop:v2:key\x00{session}\x00{sender}\x00{key}".encode("utf-8")
     return hashlib.sha256(payload).hexdigest()[:32]
 
 
 def validate_message(message, session):
-    if not isinstance(message, dict) or set(message) != FIELDS:
-        raise Error("Message fields do not match schema v1")
-    if type(message["v"]) is not int or message["v"] != 1:
+    if not isinstance(message, dict) or "v" not in message:
+        raise Error("Message fields do not match schema v1 or v2")
+    version = message["v"]
+    if type(version) is not int or version not in (1, 2):
         raise Error("Unsupported message schema version")
+    expected_fields = FIELDS_V1 if version == 1 else FIELDS_V2
+    if set(message) != expected_fields:
+        raise Error(f"Message fields do not match schema v{version}")
     checked(message["id"], ID, "message ID")
     if message["session"] != session:
         raise Error("Message belongs to another session")
     if type(message["ts"]) is not int or not 0 <= message["ts"] <= 253402300799999:
         raise Error("Timestamp must be Unix milliseconds in the years 1970-9999")
     alias(message["from"])
-    if not isinstance(message["to"], list):
-        raise Error("Message 'to' field must be a list of aliases")
-    normalized_to = recipients(message["to"])
-    if len(normalized_to) != len(message["to"]):
-        raise Error("Message 'to' field must not contain duplicate aliases")
+    if version == 1:
+        alias(message["to"], recipient=True)
+    else:
+        if not isinstance(message["to"], list):
+            raise Error("Message 'to' field must be a list of aliases")
+        normalized_to = recipients(message["to"])
+        if len(normalized_to) != len(message["to"]):
+            raise Error("Message 'to' field must not contain duplicate aliases")
+        kind_value(message["kind"])
+        subject_text(message["subject"])
+        if not isinstance(message["refs"], list):
+            raise Error("Message 'refs' field must be a list")
+        refs_list(message["refs"])
     checked(message["thread"], ID, "thread ID")
     if message["in_reply_to"] is not None:
         checked(message["in_reply_to"], ID, "parent message ID")
-    kind_value(message["kind"])
-    subject_text(message["subject"])
-    if not isinstance(message["refs"], list):
-        raise Error("Message 'refs' field must be a list")
-    refs_list(message["refs"])
     body_text(message["body"])
     return message
 
@@ -361,6 +373,47 @@ class Store:
             checked(parent, ID, "parent message ID")
             if thread is None:
                 raise Error("A reply must specify its thread")
+
+        def _same_keyed_payload(existing, candidate):
+            return (
+                existing["from"] == candidate["from"]
+                and message_recipients(existing) == candidate["to"]
+                and existing["thread"] == candidate["thread"]
+                and existing["in_reply_to"] == candidate["in_reply_to"]
+                and message_kind(existing) == candidate["kind"]
+                and message_subject(existing) == candidate["subject"]
+                and message_refs(existing) == candidate["refs"]
+                and existing["body"] == candidate["body"]
+            )
+
+        if validated_key is not None:
+            keyed_id = deterministic_key_id(session, sender, validated_key)
+            candidate_check = {
+                "from": sender,
+                "to": to_list,
+                "thread": thread or keyed_id,
+                "in_reply_to": parent,
+                "kind": validated_kind,
+                "subject": validated_subject,
+                "refs": validated_refs,
+                "body": body,
+            }
+            existing_snap = self.scan(session)
+            if any(
+                f"Conflicting contents for message {keyed_id};" in w for w in existing_snap.warnings
+            ):
+                raise Error(
+                    f"Idempotency key {validated_key!r} refers to conflicted message {keyed_id}"
+                )
+            existing = next((m for m in existing_snap.messages if m["id"] == keyed_id), None)
+            if existing is not None:
+                if _same_keyed_payload(existing, candidate_check):
+                    return existing
+                raise Error(
+                    f"Idempotency key {validated_key!r} already used for a different message "
+                    f"({keyed_id})"
+                )
+
         with directory(self.home, "sessions", session, "messages") as fd:
             attempts = 1 if validated_key is not None else 10
             for _ in range(attempts):
@@ -371,7 +424,7 @@ class Store:
                     else uuid7_hex(ts_ms)
                 )
                 message = {
-                    "v": 1,
+                    "v": 2,
                     "id": message_id,
                     "session": session,
                     "ts": ts_ms,
@@ -391,17 +444,7 @@ class Store:
                     if validated_key is None:
                         continue
                     existing = validate_message(read_json(fd, f"{message_id}.json"), session)
-                    compare_fields = (
-                        "from",
-                        "to",
-                        "thread",
-                        "in_reply_to",
-                        "kind",
-                        "subject",
-                        "refs",
-                        "body",
-                    )
-                    if all(existing[f] == message[f] for f in compare_fields):
+                    if _same_keyed_payload(existing, message):
                         return existing
                     raise Error(
                         f"Idempotency key {validated_key!r} already used for a different message "
@@ -411,9 +454,10 @@ class Store:
 
     @staticmethod
     def addressed(message, reader, direct_only=False):
-        if reader in message["to"]:
+        to_list = message_recipients(message)
+        if reader in to_list:
             return True
-        if not direct_only and "all" in message["to"] and message["from"] != reader:
+        if not direct_only and "all" in to_list and message["from"] != reader:
             return True
         return False
 
@@ -424,7 +468,7 @@ class Store:
         result = messages
         if kinds is not None:
             allowed = {kind_value(k) for k in kinds}
-            result = [m for m in result if m["kind"] in allowed]
+            result = [m for m in result if message_kind(m) in allowed]
         if sender is not None:
             alias(sender)
             result = [m for m in result if m["from"] == sender]
@@ -500,6 +544,8 @@ class Store:
         if not 0.0 <= settle <= 30.0:
             raise Error("Settle window must be between 0 and 30 seconds")
         deadline = None if timeout == 0 else time.monotonic() + timeout
+        # Capture baseline before scanning so writes during the initial scan are never missed.
+        fingerprint = self.messages_fingerprint(session)
         result = self.inbox(
             session,
             reader,
@@ -511,18 +557,17 @@ class Store:
         )
         if result.messages:
             return result, False
-        fingerprint = self.messages_fingerprint(session)
         while True:
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return Snapshot(messages=[], warnings=result.warnings), True
-                sleep_for = min(interval, remaining)
-            else:
-                sleep_for = interval
-            time.sleep(sleep_for)
             current = self.messages_fingerprint(session)
             if current == fingerprint:
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return Snapshot(messages=[], warnings=result.warnings), True
+                    sleep_for = min(interval, remaining)
+                else:
+                    sleep_for = interval
+                time.sleep(sleep_for)
                 continue
             fingerprint = current
             # Briefly retry if a newly synced file is still being written.
@@ -633,10 +678,11 @@ class Store:
         if not self.addressed(original, sender):
             raise Error("Reply requires a message addressed to your alias or all")
         if reply_all:
-            if "all" in original["to"]:
+            orig_to = message_recipients(original)
+            if "all" in orig_to:
                 target = ["all"]
             else:
-                others = [r for r in original["to"] if r != sender and r != original["from"]]
+                others = [r for r in orig_to if r != sender and r != original["from"]]
                 target = [original["from"], *others]
         else:
             target = [original["from"]]
@@ -662,7 +708,7 @@ class Store:
             grouped.setdefault(message["thread"], []).append(message)
         summaries = []
         for thread_id, messages in grouped.items():
-            subject = next((m["subject"] for m in messages if m["subject"]), None)
+            subject = next((message_subject(m) for m in messages if message_subject(m)), None)
             if subject is None:
                 first_line = messages[0]["body"].strip().splitlines()[0]
                 subject = first_line[:80]
@@ -672,9 +718,9 @@ class Store:
                 if m["from"] not in seen:
                     seen.add(m["from"])
                     participants.append(m["from"])
-            kinds = sorted({m["kind"] for m in messages})
+            kinds = sorted({message_kind(m) for m in messages})
             open_questions = sum(
-                1 for m in messages if m["kind"] in OPEN_KINDS and m["id"] not in replied_ids
+                1 for m in messages if message_kind(m) in OPEN_KINDS and m["id"] not in replied_ids
             )
             last = messages[-1]
             summaries.append(
@@ -719,12 +765,12 @@ class Store:
                 "thread": m["thread"],
                 "ts": m["ts"],
                 "from": m["from"],
-                "to": m["to"],
-                "kind": m["kind"],
-                "subject": m["subject"] or m["body"].strip().splitlines()[0][:80],
+                "to": message_recipients(m),
+                "kind": message_kind(m),
+                "subject": message_subject(m) or m["body"].strip().splitlines()[0][:80],
             }
             for m in messages
-            if m["kind"] in OPEN_KINDS and m["id"] not in replied_ids
+            if message_kind(m) in OPEN_KINDS and m["id"] not in replied_ids
         ]
 
         highlights = [
@@ -733,12 +779,12 @@ class Store:
                 "thread": m["thread"],
                 "ts": m["ts"],
                 "from": m["from"],
-                "to": m["to"],
-                "kind": m["kind"],
-                "subject": m["subject"] or m["body"].strip().splitlines()[0][:80],
+                "to": message_recipients(m),
+                "kind": message_kind(m),
+                "subject": message_subject(m) or m["body"].strip().splitlines()[0][:80],
             }
             for m in messages
-            if m["kind"] in HIGHLIGHT_KINDS
+            if message_kind(m) in HIGHLIGHT_KINDS
         ][-5:]
 
         unread = None
@@ -770,15 +816,16 @@ class Store:
         self.metadata(session)
         src = Path(source_path)
         try:
-            with open(src, "rb") as stream:
-                info = os.fstat(stream.fileno())
-                if not stat.S_ISREG(info.st_mode):
-                    raise Error(f"Artifact source must be a regular file: {source_path}")
-                if info.st_size > ARTIFACT_LIMIT:
-                    raise Error(f"Artifact exceeds {ARTIFACT_LIMIT} bytes: {source_path}")
-                data = stream.read(ARTIFACT_LIMIT + 1)
+            handle = os.open(src, os.O_RDONLY | os.O_NONBLOCK)
         except FileNotFoundError:
             raise Error(f"Artifact source does not exist: {source_path}") from None
+        with os.fdopen(handle, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise Error(f"Artifact source must be a regular file: {source_path}")
+            if info.st_size > ARTIFACT_LIMIT:
+                raise Error(f"Artifact exceeds {ARTIFACT_LIMIT} bytes: {source_path}")
+            data = stream.read(ARTIFACT_LIMIT + 1)
         if len(data) > ARTIFACT_LIMIT:
             raise Error(f"Artifact exceeds {ARTIFACT_LIMIT} bytes: {source_path}")
         digest = hashlib.sha256(data).hexdigest()
@@ -868,9 +915,10 @@ class Store:
         matched = []
         for m in candidates:
             haystacks = [m["body"]]
-            if m["subject"]:
-                haystacks.append(m["subject"])
-            haystacks.extend(m["refs"])
+            subj = message_subject(m)
+            if subj:
+                haystacks.append(subj)
+            haystacks.extend(message_refs(m))
             if any(matcher(text) for text in haystacks):
                 matched.append(m)
         snapshot.messages = matched

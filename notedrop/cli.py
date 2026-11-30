@@ -22,6 +22,10 @@ from .store import (
     body_text,
     checked,
     kind_value,
+    message_kind,
+    message_recipients,
+    message_refs,
+    message_subject,
 )
 
 DURATION = re.compile(r"^(\d+)([smhd])$")
@@ -340,8 +344,10 @@ def warn(warnings):
     return 3 if warnings else 0
 
 
-def format_recipients(to_list):
-    return ",".join(to_list)
+def format_recipients(to_value):
+    if isinstance(to_value, str):
+        return to_value
+    return ",".join(to_value)
 
 
 def message_summary_dict(message):
@@ -351,24 +357,25 @@ def message_summary_dict(message):
         "id": message["id"],
         "ts": message["ts"],
         "from": message["from"],
-        "to": message["to"],
+        "to": message_recipients(message),
         "thread": message["thread"],
         "in_reply_to": message["in_reply_to"],
-        "kind": message["kind"],
-        "subject": message["subject"],
-        "refs": message["refs"],
+        "kind": message_kind(message),
+        "subject": message_subject(message),
+        "refs": message_refs(message),
         "preview": preview,
         "body_bytes": len(message["body"].encode("utf-8")),
     }
 
 
 def print_message_summary(message, flush=False):
-    label = message["subject"] or message["body"].strip().splitlines()[0][:80]
+    subj = message_subject(message)
+    label = subj or message["body"].strip().splitlines()[0][:80]
     size = len(message["body"].encode("utf-8"))
     print(
         f"{message['id']}  {timestamp(message['ts'])}  "
         f"{message['from']} -> {format_recipients(message['to'])}  "
-        f"[{message['kind']}]  {safe_text(label)} ({size}B)",
+        f"[{message_kind(message)}]  {safe_text(label)} ({size}B)",
         flush=flush,
     )
 
@@ -376,15 +383,17 @@ def print_message_summary(message, flush=False):
 def print_message(message, flush=False):
     header = (
         f"{message['id']}  {timestamp(message['ts'])}  "
-        f"{message['from']} -> {format_recipients(message['to'])}  [{message['kind']}]"
+        f"{message['from']} -> {format_recipients(message['to'])}  [{message_kind(message)}]"
     )
     print(header, flush=flush)
     meta = f"thread {message['thread']}  reply-to {message['in_reply_to'] or '-'}"
-    if message["subject"]:
-        meta += f"  subject {safe_text(message['subject'])}"
+    subj = message_subject(message)
+    if subj:
+        meta += f"  subject {safe_text(subj)}"
     print(meta, flush=flush)
-    if message["refs"]:
-        print("refs: " + ", ".join(safe_text(r) for r in message["refs"]), flush=flush)
+    refs = message_refs(message)
+    if refs:
+        print("refs: " + ", ".join(safe_text(r) for r in refs), flush=flush)
     print(safe_text(message["body"]), flush=flush)
     print(flush=flush)
 
@@ -419,14 +428,16 @@ def markdown(session, messages, warnings, thread=None):
             f"- Time: {timestamp(message['ts'])}",
             f"- From: {message['from']}",
             f"- To: {format_recipients(message['to'])}",
-            f"- Kind: {message['kind']}",
+            f"- Kind: {message_kind(message)}",
             f"- Thread: {message['thread']}",
             f"- Reply to: {message['in_reply_to'] or '(none)'}",
         ]
-        if message["subject"]:
-            lines.append(f"- Subject: {message['subject']}")
-        if message["refs"]:
-            lines.append(f"- Refs: {', '.join(message['refs'])}")
+        subj = message_subject(message)
+        if subj:
+            lines.append(f"- Subject: {subj}")
+        refs = message_refs(message)
+        if refs:
+            lines.append(f"- Refs: {', '.join(refs)}")
         lines.append("")
         # Indent verbatim text so a peer's Markdown cannot replace transcript headings.
         lines.extend("    " + line for line in message["body"].split("\n"))
@@ -501,9 +512,9 @@ def print_tree(messages):
 
     def render(node, prefix="", is_last=True, is_root=False):
         branch = "" if is_root else ("└─ " if is_last else "├─ ")
-        label = node["subject"] or node["body"].strip().splitlines()[0][:80]
+        label = message_subject(node) or node["body"].strip().splitlines()[0][:80]
         print(
-            f"{prefix}{branch}{node['id']} [{node['kind']}] "
+            f"{prefix}{branch}{node['id']} [{message_kind(node)}] "
             f"{node['from']} -> {format_recipients(node['to'])} "
             f"({format_age(node['ts'], now_ms)}): {safe_text(label)}"
         )
@@ -584,6 +595,8 @@ def run_tail(store, session, args):
         else:
             print_message(message, flush=True)
 
+    # Capture baseline before scanning so writes during the initial scan are never missed.
+    fingerprint = store.messages_fingerprint(session)
     snapshot = store.scan(session)
     filtered = store.filter_messages(
         snapshot.messages, kinds=kinds, sender=args.sender, thread=args.thread
@@ -595,11 +608,10 @@ def run_tail(store, session, args):
     if not args.follow:
         return warn(snapshot.warnings)
     warn(snapshot.warnings)
-    fingerprint = store.messages_fingerprint(session)
     while True:
-        time.sleep(args.interval)
         current = store.messages_fingerprint(session)
         if current == fingerprint:
+            time.sleep(args.interval)
             continue
         fingerprint = current
         snapshot = store.scan(session)

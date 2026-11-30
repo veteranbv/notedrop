@@ -592,6 +592,84 @@ class MailboxTest(unittest.TestCase):
         self.assertEqual(unhealthy["tmp_files"], [".leftover.tmp"])
         self.assertEqual(len(unhealthy["issues"]), 1)
 
+    def test_v1_messages_are_preserved_read_only_alongside_v2(self):
+        legacy_id = uuid.uuid4().hex
+        legacy = {
+            "v": 1,
+            "id": legacy_id,
+            "session": self.session,
+            "ts": 1767268800000,
+            "from": "alice",
+            "to": "all",
+            "thread": legacy_id,
+            "in_reply_to": None,
+            "body": "Legacy v1 broadcast",
+        }
+        legacy_path = self.write_record(legacy)
+        before_bytes = legacy_path.read_bytes()
+
+        inbox = self.store.inbox(self.session, "bob")
+        self.assertEqual(inbox.warnings, [])
+        self.assertEqual(inbox.messages, [legacy])
+
+        reply, warnings = self.store.reply(
+            self.session, "bob", legacy_id, "v2 reply", reply_all=True, kind="decision"
+        )
+        self.assertEqual(warnings, [])
+        self.assertEqual(reply["v"], 2)
+        self.assertEqual(reply["to"], ["all"])
+        self.assertEqual(legacy_path.read_bytes(), before_bytes)
+
+        digest, warnings = self.store.status(self.session, reader="carol")
+        self.assertEqual(warnings, [])
+        self.assertEqual(digest["message_count"], 2)
+        self.assertEqual(digest["unread_count"], 2)
+        self.assertEqual(len(self.store.search(self.session, "Legacy").messages), 1)
+        self.assertEqual(len(self.store.threads(self.session)[0]), 1)
+
+    def test_wait_does_not_miss_write_during_initial_scan(self):
+        real_inbox = self.store.inbox
+        injected = False
+
+        def racing_inbox(*args, **kwargs):
+            nonlocal injected
+            result = real_inbox(*args, **kwargs)
+            if not injected:
+                injected = True
+                self.send("Arrived during initial scan", sender="alice", to="bob")
+            return result
+
+        with patch.object(self.store, "inbox", side_effect=racing_inbox):
+            snap, timed_out = self.store.wait(
+                self.session, "bob", timeout=1.0, interval=0.05, settle=0.0
+            )
+        self.assertFalse(timed_out)
+        self.assertEqual(len(snap.messages), 1)
+        self.assertEqual(snap.messages[0]["body"], "Arrived during initial scan")
+
+    def test_idempotent_key_resolves_provider_renamed_file(self):
+        first = self.send("Stable payload", sender="alice", to="bob", key="renamed-key")
+        canonical = self.messages / f"{first['id']}.json"
+        renamed = self.messages / "provider-copy.json"
+        canonical.rename(renamed)
+
+        with patch("notedrop.store.time.time_ns", return_value=(first["ts"] + 5000) * 1_000_000):
+            retry = self.send("Stable payload", sender="alice", to="bob", key="renamed-key")
+        self.assertEqual(retry, first)
+        self.assertFalse(canonical.exists())
+        snap = self.store.scan(self.session)
+        self.assertEqual(snap.warnings, [])
+        self.assertEqual(snap.messages, [first])
+
+        with self.assertRaisesRegex(Error, "Idempotency key"):
+            self.send("Changed payload", sender="alice", to="bob", key="renamed-key")
+
+    def test_attach_rejects_fifo_without_blocking(self):
+        fifo = self.root / "input.fifo"
+        os.mkfifo(fifo)
+        with self.assertRaisesRegex(Error, "regular file"):
+            self.store.attach(self.session, fifo)
+
 
 class RepositoryTest(unittest.TestCase):
     def test_example_has_no_symlinks_and_valid_guide(self):

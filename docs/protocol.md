@@ -35,9 +35,13 @@ deliverable and success criteria. Record subsequent decisions in messages.
 
 ## Message
 
+The CLI publishes schema `v: 2` messages and preserves read-only compatibility
+with existing `v: 1` messages (string `to`, omitting `kind`, `subject`, and
+`refs`) without ever rewriting published files.
+
 ```json
 {
-  "v": 1,
+  "v": 2,
   "id": "0195012345677abc8def0123456789ab",
   "session": "20260101-1200-demo-collab-1a2b3c4d",
   "ts": 1767268800000,
@@ -110,11 +114,13 @@ files are ignored (and reported by `doctor`). The CLI does not remove unknown
 temporary files because another process could still own them.
 
 When `--key TOKEN` is supplied to `send` or `reply`, the CLI derives a
-deterministic 32-hex ID from `SHA-256("notedrop:v1:key\0" + session + "\0" +
-sender + "\0" + key)[:16]`. If that message already exists with identical
-content fields (`from`, `to`, `thread`, `in_reply_to`, `kind`, `subject`,
-`refs`, `body`), the CLI returns the existing record idempotently; if the key
-was reused for different content, the CLI fails with exit code `2`.
+deterministic 32-hex ID from `SHA-256("notedrop:v2:key\0" + session + "\0" +
+sender + "\0" + key)[:16]`. It checks validated records by ID across the
+messages directory (including provider-renamed copies) before publishing. If
+that message already exists with identical content fields (`from`, `to`,
+`thread`, `in_reply_to`, `kind`, `subject`, `refs`, `body`), the CLI returns
+the existing record idempotently; if the key was reused for different content
+or refers to a conflicted ID, the CLI fails with exit code `2`.
 
 Directory descriptors and `O_NOFOLLOW` prevent following symlinks beneath
 configured data and state roots. Regular-file checks and nonblocking opens
