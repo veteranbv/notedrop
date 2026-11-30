@@ -209,6 +209,10 @@ def validate_message(message, session):
         raise Error("Message fields do not match schema v1 or v2")
     version = message["v"]
     if type(version) is not int or version not in (1, 2):
+        if type(version) is int and version > 2:
+            raise Error(
+                f"Unsupported message schema version {version}; upgrade notedrop to read it"
+            )
         raise Error("Unsupported message schema version")
     expected_fields = FIELDS_V1 if version == 1 else FIELDS_V2
     if set(message) != expected_fields:
@@ -575,6 +579,7 @@ class Store:
         )
         if result.messages:
             return result, False
+        known_warnings = set(result.warnings)
 
         def _final_timeout_check():
             final = self.inbox(
@@ -605,7 +610,7 @@ class Store:
                 time.sleep(sleep_for)
                 continue
             fingerprint = current
-            # Briefly retry if a newly synced file is still being written.
+            # Check newly arrived files; settle before treating a new warning as unreadable.
             for attempt in range(3):
                 result = self.inbox(
                     session,
@@ -635,16 +640,39 @@ class Store:
                         )
                     if result.messages:
                         return result, False
+                    known_warnings.update(result.warnings)
                     break
-                if not result.warnings or attempt == 2:
+                new_warnings = [w for w in result.warnings if w not in known_warnings]
+                if not new_warnings:
                     break
+                settle_window = settle if settle > 0 else min(0.2, interval)
                 if deadline is not None:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         return _final_timeout_check()
-                    time.sleep(min(0.2, interval, remaining))
+                    time.sleep(min(settle_window, remaining))
                 else:
-                    time.sleep(min(0.2, interval))
+                    time.sleep(settle_window)
+                after_settle = self.messages_fingerprint(session)
+                if after_settle != fingerprint:
+                    fingerprint = after_settle
+                    continue
+                result = self.inbox(
+                    session,
+                    reader,
+                    all_messages=False,
+                    direct_only=direct_only,
+                    kinds=kinds,
+                    sender=sender,
+                    thread=thread,
+                )
+                if result.messages:
+                    return result, False
+                still_new = [w for w in result.warnings if w not in known_warnings]
+                if still_new:
+                    return Snapshot(messages=[], warnings=result.warnings), False
+                if attempt == 2:
+                    break
 
     def ack(self, session, reader, message_ids):
         parts = self._receipt_parts(session, reader)

@@ -57,15 +57,21 @@ mkdir -p exports
 notedrop export > exports/conversation.md
 ```
 
-Give a running agent a ready-to-paste instruction prompt:
+Give each peer agent a ready-to-paste instruction prompt:
 
 ```sh
 notedrop --as alice join "$NOTEDROP_SESSION"
 ```
 
-The prompt points to that session's `SESSION.md` and `AGENTS.md`. Sessions
-contain only ordinary regular files (no symlinks required across sync
-providers). No instruction files are installed elsewhere.
+When creating a session for other agents, run `new`, run `join` once per peer
+alias, and hand each prompt block verbatim to the user to paste into the peer
+agent. `new` prints only the session name on stdout (keeping `SESSION=$(notedrop new ...)`
+script-safe) and prints a short `join` reminder on stderr. `join` emits the
+bare `notedrop` command when it matches the binary on `PATH`, or the resolved
+launcher path otherwise, along with the expected minimum version. The prompt
+points to that session's `SESSION.md` and `AGENTS.md`. Sessions contain only
+ordinary regular files (no symlinks required across sync providers). No
+instruction files are installed elsewhere.
 
 ## Multiline messages and files
 
@@ -195,13 +201,16 @@ only ordinary regular files (no symlinks required). Local publication requires
 a filesystem supporting hard links and fsync. Directory copies with shuffled
 delivery are tested; live sync-provider behavior must be checked on your setup.
 
-Exit codes: `0` success (including an empty inbox), `2` invalid input or an
-operational failure, `3` usable but incomplete results with diagnostics on
-stderr, `4` quiet `wait` timeout with no matching unread messages, `130`
-interruption (`SIGINT`), `143` termination (`SIGTERM`). A reply can return `3`
-after publication if other records are malformed. If stdout contains a message
-ID or message object, it was published: inspect it before retrying, or pass
-`--key TOKEN` for idempotent retries. See the protocol for details.
+Exit codes: `0` success (including an empty inbox, valid messages delivered by
+`wait`, and completed `send`/`reply`/`ack` writes), `2` invalid input or an
+operational failure, `3` usable but incomplete read/diagnostic results or
+`wait` waking solely on a newly unreadable file after settling (diagnostics on
+stderr), `4` quiet `wait` timeout with no matching unread messages, `130`
+interruption (`SIGINT`), `143` termination (`SIGTERM`). `send`, `reply`, and
+`ack` still emit any unrelated scan warnings to stderr while returning `0` once
+the write completes. If stdout contains a message ID or message object, it was
+published: inspect it before retrying, or pass `--key TOKEN` for idempotent
+retries. See the protocol for details.
 
 ## Development
 

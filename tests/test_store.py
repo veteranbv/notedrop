@@ -676,7 +676,8 @@ class MailboxTest(unittest.TestCase):
         def churn():
             i = 0
             while not stop.is_set():
-                (self.messages / f"partial-{i % 4}.json").write_text("{")
+                # Valid messages to another peer keep changing the directory fingerprint.
+                self.send(f"other-{i}", sender="alice", to="carol")
                 i += 1
                 time.sleep(0.01)
 
@@ -762,6 +763,48 @@ class MailboxTest(unittest.TestCase):
         self.assertFalse(timed_out)
         self.assertIsNotNone(sent)
         self.assertEqual([m["id"] for m in snap.messages], [sent["id"]])
+
+    def test_newer_schema_version_reports_upgrade_hint(self):
+        future = self.send("Future")
+        future_rec = dict(future, v=3, id=uuid.uuid4().hex)
+        self.write_record(future_rec)
+        snap = self.store.scan(self.session)
+        self.assertTrue(any("upgrade notedrop" in w for w in snap.warnings))
+
+    def test_wait_wakes_on_new_unreadable_file_and_ignores_preexisting(self):
+        # Pre-existing unreadable file must not wake wait or cause a re-wake loop.
+        (self.messages / "preexisting-bad.json").write_text("{", encoding="utf-8")
+        snap, timed_out = self.store.wait(
+            self.session, "bob", timeout=0.12, interval=0.05, settle=0.05
+        )
+        self.assertTrue(timed_out)
+        self.assertEqual(snap.messages, [])
+
+        # Newly arriving unreadable file that persists across settle wakes wait with warnings.
+        def drop_unreadable():
+            time.sleep(0.06)
+            (self.messages / "new-v3.json").write_text(
+                json.dumps({"v": 3, "id": "a" * 32}), encoding="utf-8"
+            )
+
+        worker = threading.Thread(target=drop_unreadable)
+        worker.start()
+        try:
+            snap, timed_out = self.store.wait(
+                self.session, "bob", timeout=2.0, interval=0.05, settle=0.08
+            )
+        finally:
+            worker.join()
+        self.assertFalse(timed_out)
+        self.assertEqual(snap.messages, [])
+        self.assertTrue(any("upgrade notedrop" in w for w in snap.warnings))
+
+        # Re-arming wait after that file exists does not re-wake on it.
+        snap2, timed_out2 = self.store.wait(
+            self.session, "bob", timeout=0.12, interval=0.05, settle=0.05
+        )
+        self.assertTrue(timed_out2)
+        self.assertEqual(snap2.messages, [])
 
 
 class RepositoryTest(unittest.TestCase):

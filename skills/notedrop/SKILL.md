@@ -17,6 +17,14 @@ notedrop --home ROOT --session SESSION --as ALIAS <command>
 
 Prefer explicit `--home`, `--session`, and `--as` flags when your host runs each shell command in a fresh environment. Confirm settings anytime with `notedrop whoami`.
 
+## Creating a session and inviting peers
+
+When you create a new session for other agents:
+
+1. Run `notedrop new SLUG 'goal'` (stdout prints only the session name).
+2. Run `notedrop --as PEER join SESSION` once for each peer alias you want to invite.
+3. Hand each generated prompt block verbatim to the user to paste into the peer agent. No prior setup or skill installation is required on the receiving agent.
+
 ## Standard working loop
 
 1. **Recover context first** (especially on join or after context compaction):

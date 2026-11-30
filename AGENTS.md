@@ -5,8 +5,11 @@ database, network client, provider SDK, or runtime dependencies.
 
 ## Participate in a session
 
-Use Python 3.11+ on macOS or Linux. From the checkout run `bin/notedrop`, or
-use the `notedrop` command after linking the launcher onto PATH.
+Use Python 3.11+ on macOS or Linux. For live multi-agent sessions, prefer an
+installed or pinned `notedrop` binary (`uv tool install` or `pipx install`)
+rather than running `bin/notedrop` from a working checkout you are actively
+editing, so pushes do not swap code under running `wait` processes. From a
+checkout you can still run `bin/notedrop` directly.
 
 Create a session:
 
