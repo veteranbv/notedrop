@@ -558,6 +558,8 @@ class Store:
         if result.messages:
             return result, False
         while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                return Snapshot(messages=[], warnings=result.warnings), True
             current = self.messages_fingerprint(session)
             if current == fingerprint:
                 if deadline is not None:
@@ -600,7 +602,13 @@ class Store:
                     return result, False
                 if not result.warnings or attempt == 2:
                     break
-                time.sleep(min(0.2, interval))
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return Snapshot(messages=[], warnings=result.warnings), True
+                    time.sleep(min(0.2, interval, remaining))
+                else:
+                    time.sleep(min(0.2, interval))
 
     def ack(self, session, reader, message_ids):
         parts = self._receipt_parts(session, reader)

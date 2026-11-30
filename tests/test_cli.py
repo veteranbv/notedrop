@@ -457,6 +457,71 @@ class CLITest(unittest.TestCase):
         self.assertEqual(stdout, "")
         self.assertEqual(stderr, "")
 
+    def test_fetch_force_rejects_fifo_without_blocking(self):
+        sample = self.root / "payload.txt"
+        sample.write_text("data\n", encoding="utf-8")
+        ref = self.run_cli("attach", str(sample)).stdout.strip()
+        fifo = self.root / "out.fifo"
+        os.mkfifo(fifo)
+        result = self.run_cli("fetch", ref, "-o", str(fifo), "--force", code=2)
+        self.assertIn("not a regular file", result.stderr)
+
+    def test_tail_follow_reports_new_scan_warnings(self):
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "notedrop", "tail", "-f", "--interval", "0.05"],
+            env=self.env,
+            cwd=REPO,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            time.sleep(0.15)
+            bad = self.root / "mail" / "sessions" / self.session / "messages" / "late-bad.json"
+            bad.write_text("{", encoding="utf-8")
+            time.sleep(0.2)
+            proc.send_signal(signal.SIGTERM)
+            _, stderr = proc.communicate(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        self.assertEqual(proc.returncode, 143)
+        self.assertIn("late-bad.json", stderr)
+
+    def test_tree_renders_deep_reply_chain_without_recursion_error(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        from notedrop.cli import print_tree
+
+        root_id = f"{0:032x}"
+        chain = []
+        for idx in range(1100):
+            mid = f"{idx:032x}"
+            chain.append(
+                {
+                    "v": 2,
+                    "id": mid,
+                    "session": self.session,
+                    "ts": 1767268800000 + idx,
+                    "from": "alice" if idx % 2 == 0 else "bob",
+                    "to": ["bob" if idx % 2 == 0 else "alice"],
+                    "thread": root_id,
+                    "in_reply_to": None if idx == 0 else f"{idx - 1:032x}",
+                    "kind": "note",
+                    "subject": None,
+                    "refs": [],
+                    "body": f"reply {idx}",
+                }
+            )
+        buf = StringIO()
+        with redirect_stdout(buf):
+            print_tree(chain)
+        lines = buf.getvalue().splitlines()
+        self.assertEqual(len(lines), 1100)
+        self.assertIn("reply 1099", lines[-1])
+
 
 if __name__ == "__main__":
     unittest.main()

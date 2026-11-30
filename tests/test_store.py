@@ -670,6 +670,31 @@ class MailboxTest(unittest.TestCase):
         with self.assertRaisesRegex(Error, "regular file"):
             self.store.attach(self.session, fifo)
 
+    def test_wait_enforces_deadline_under_continuous_directory_churn(self):
+        stop = threading.Event()
+
+        def churn():
+            i = 0
+            while not stop.is_set():
+                (self.messages / f"partial-{i % 4}.json").write_text("{")
+                i += 1
+                time.sleep(0.01)
+
+        worker = threading.Thread(target=churn)
+        worker.start()
+        try:
+            start = time.monotonic()
+            snap, timed_out = self.store.wait(
+                self.session, "bob", timeout=0.12, interval=0.05, settle=0.0
+            )
+            elapsed = time.monotonic() - start
+        finally:
+            stop.set()
+            worker.join()
+        self.assertTrue(timed_out)
+        self.assertEqual(snap.messages, [])
+        self.assertLess(elapsed, 0.6)
+
 
 class RepositoryTest(unittest.TestCase):
     def test_example_has_no_symlinks_and_valid_guide(self):

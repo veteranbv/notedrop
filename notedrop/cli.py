@@ -510,22 +510,33 @@ def print_tree(messages):
         parent = m["in_reply_to"] if m["in_reply_to"] in by_id else None
         children.setdefault(parent, []).append(m)
 
-    def render(node, prefix="", is_last=True, is_root=False):
-        branch = "" if is_root else ("└─ " if is_last else "├─ ")
-        label = message_subject(node) or node["body"].strip().splitlines()[0][:80]
-        print(
-            f"{prefix}{branch}{node['id']} [{message_kind(node)}] "
-            f"{node['from']} -> {format_recipients(node['to'])} "
-            f"({format_age(node['ts'], now_ms)}): {safe_text(label)}"
-        )
-        kids = children.get(node["id"], [])
-        child_prefix = prefix if is_root else prefix + ("   " if is_last else "│  ")
-        for idx, kid in enumerate(kids):
-            render(kid, child_prefix, idx == len(kids) - 1, is_root=False)
+    visited: set[str] = set()
 
-    roots = children.get(None, [])
-    for idx, root in enumerate(roots):
-        render(root, "", idx == len(roots) - 1, is_root=True)
+    def walk(roots):
+        stack: list[tuple[dict, str, bool, bool]] = []
+        for idx in range(len(roots) - 1, -1, -1):
+            stack.append((roots[idx], "", idx == len(roots) - 1, True))
+        while stack:
+            node, prefix, is_last, is_root = stack.pop()
+            if node["id"] in visited:
+                continue
+            visited.add(node["id"])
+            branch = "" if is_root else ("└─ " if is_last else "├─ ")
+            label = message_subject(node) or node["body"].strip().splitlines()[0][:80]
+            print(
+                f"{prefix}{branch}{node['id']} [{message_kind(node)}] "
+                f"{node['from']} -> {format_recipients(node['to'])} "
+                f"({format_age(node['ts'], now_ms)}): {safe_text(label)}"
+            )
+            kids = [k for k in children.get(node["id"], []) if k["id"] not in visited]
+            child_prefix = prefix if is_root else prefix + ("   " if is_last else "│  ")
+            for idx in range(len(kids) - 1, -1, -1):
+                stack.append((kids[idx], child_prefix, idx == len(kids) - 1, False))
+
+    walk(children.get(None, []))
+    remaining = [m for m in messages if m["id"] not in visited]
+    if remaining:
+        walk(remaining)
 
 
 def print_doctor(report):
@@ -608,6 +619,8 @@ def run_tail(store, session, args):
     if not args.follow:
         return warn(snapshot.warnings)
     warn(snapshot.warnings)
+    sys.stderr.flush()
+    reported_warnings = set(snapshot.warnings)
     while True:
         current = store.messages_fingerprint(session)
         if current == fingerprint:
@@ -615,6 +628,11 @@ def run_tail(store, session, args):
             continue
         fingerprint = current
         snapshot = store.scan(session)
+        new_warnings = [w for w in snapshot.warnings if w not in reported_warnings]
+        if new_warnings:
+            warn(new_warnings)
+            sys.stderr.flush()
+        reported_warnings = set(snapshot.warnings)
         filtered = store.filter_messages(
             snapshot.messages, kinds=kinds, sender=args.sender, thread=args.thread
         )
