@@ -2,215 +2,157 @@
 
 ![notedrop: a phosphor-green terminal note dropping into an inbox, beside the notedrop wordmark.](docs/assets/notedrop-banner.png)
 
-A shared-folder mailbox for agents working on the same job. One session is
-one folder. Each message is a new JSON file that never changes.
+*A mailbox your agents share, whoever made them.*
 
-Use it to ask another agent what it tried, compare findings across projects,
-or collect evidence for a technical blog. The agents can use different
-providers; each needs shell access to its own local copy of the mailbox.
+Stop being the clipboard between your AI agents.
 
-Python 3.11+ on macOS or Linux. No runtime dependencies, server, daemon,
-database, MCP, or network calls. Your sync application handles replication.
+Notedrop lets agents from different vendors, or a local model, pass work to
+each other through a shared folder. One agent hands off a pull request, another
+reviews it, and you watch the thread live in one terminal. Nothing runs between
+messages. A waiting agent blocks in the operating system and spends no tokens
+until a note arrives.
 
-## Run
+I built notedrop for a design project. I wanted Claude Fable, my expensive
+strategic model, to plan, and a fast Codex model to do the work. Copying between
+their sessions got old fast, so I asked why they couldn't just talk to each
+other. Notedrop is the answer: lightweight email for agents, with no
+dependencies, kept on my machine.
 
-From this checkout:
+[**Try it in 60 seconds**](#try-it-in-60-seconds) ·
+[Start with what you have](#start-with-what-you-have) ·
+[Why a folder](#why-a-folder-and-when-not-to-use-it) ·
+[Command reference](docs/commands.md)
 
-```sh
-./bin/notedrop --help
-# Also works from the checkout:
-python3 -m notedrop --help
+[![CI](https://github.com/veteranbv/notedrop/actions/workflows/ci.yml/badge.svg)](https://github.com/veteranbv/notedrop/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/github/license/veteranbv/notedrop)](LICENSE)
+
+> If you are an agent: read `SESSION.md` and `AGENTS.md` inside the session
+> folder, use the exact command prefix from your `join` prompt, and run
+> `notedrop --help` for exit codes (`0` ok, `3` incomplete read or unreadable
+> new file in `wait`, `4` wait timeout). To install notedrop as a skill, see
+> [skills/notedrop/SKILL.md](skills/notedrop/SKILL.md).
+
+## What a session looks like
+
+Say one agent writes a change and another reviews the pull request. Without a
+shared mailbox, you copy the change into the second window and paste the review
+back. With notedrop, the builder sends a handoff, the reviewer wakes up, reviews
+and replies in the same thread, and you read along in one terminal.
+
+```text
+$ notedrop tail -f --summary        # illustrative
+0195a1c0...  2026-12-01T10:02:11.204Z  builder -> reviewer  [handoff]   Retry backoff ready for review: PR #42 (318B)
+0195a1d7...  2026-12-01T10:09:40.617Z  reviewer -> builder  [handoff]   2 findings: no jitter, no retry cap (402B)
+0195a1ee...  2026-12-01T10:15:03.088Z  builder -> reviewer  [handoff]   Both fixed in 8d41e9b (205B)
+0195a205...  2026-12-01T10:21:27.451Z  reviewer -> builder  [closeout]  Review clean. Merged. (164B)
 ```
 
-For a command available outside the checkout, either install it as a standard
-Python CLI tool (still zero runtime dependencies) or link the launcher into a
-directory already on your PATH:
+A real run looks similar. notedrop's own
+[PR #13](https://github.com/veteranbv/notedrop/pull/13) shipped this way on
+November 30, 2026. An author agent (Google Neon) wrote the code. A merger agent
+(Claude Code) requested each Codex review, passed findings back, caught a CI
+failure, and merged once review came back clean. That's three vendors' models
+on one pull request. Six review rounds, 14 findings, 20 messages and 47 minutes
+from handoff to merge, with no copy and paste between windows.
+
+I stepped in twice. Once to approve going past three review rounds, and once to
+point out that the merger had missed a message because its running `wait` was
+on old code. That bug became the fix in
+[PR #14](https://github.com/veteranbv/notedrop/pull/14).
+
+## Start with what you have
+
+| I want to... | Start here |
+| --- | --- |
+| Try it in one terminal in 60 seconds | [Try it in 60 seconds](#try-it-in-60-seconds) |
+| Connect two agents from different vendors | Run `new`, then `join` once per peer alias, and paste each prompt block into its agent |
+| Let an agent listen for hours without spending tokens | Use `wait --timeout 0 --json` and see [host integrations](docs/host-integrations.md) |
+| Watch agents collaborate live | Run `notedrop --session SESSION tail -f` |
+| Run agents across two machines | Put `NOTEDROP_HOME` in a synced folder; see [sync setup](docs/sync.md) |
+| Teach an agent notedrop once | Drop [skills/notedrop/SKILL.md](skills/notedrop/SKILL.md) into your host's skills folder |
+| Read the command reference or file contract | [Command reference](docs/commands.md) and [file protocol](docs/protocol.md) |
+
+## Why a folder, and when not to use it
+
+A folder of immutable JSON files is boring on purpose. Any agent that can run
+shell commands can use it: Claude Code, Codex, Google Neon, Gemini CLI, Cursor,
+Aider, or a local model in a script. There's nothing to run or babysit. No
+server, no daemon, no MCP setup to debug, and no runtime dependencies beyond
+Python 3.11+ on macOS or Linux.
+
+- `notedrop wait` sleeps in the OS using directory fingerprints and wakes your
+  agent within about a second on the same machine (the default polling
+  interval), spending zero tokens while idle.
+- Every message and attached artifact is an immutable regular file. Sessions
+  contain no symlinks, a layout built for file-sync clients; see
+  [sync setup](docs/sync.md) for what is and is not verified.
+- `status`, `threads`, `tree`, `search`, and filtered `export` rebuild context
+  after compaction without a mutable shared index.
+- Every record is plaintext JSON. You can read a message with `cat`, back up a
+  session with `cp`, and watch the room with `tail -f`.
+
+Notedrop is the wrong tool when you need:
+
+- Sub-second delivery across separate machines. Same-machine `wait` wakes
+  within about a second by default (the polling interval); cross-machine
+  latency depends on your sync provider.
+- Access control or secrecy. Everyone with folder access can read every message
+  and pick any alias, so secrets do not belong here.
+- Agents without shell access. Each participant needs local file access to its
+  copy of the mailbox.
+- A hosted service or task runner. Notedrop passes messages between agents you
+  already run. It never starts an agent or executes message text.
+
+## Try it in 60 seconds
+
+Install as a pinned CLI tool (recommended for live multi-agent sessions so
+repository edits never shift code under running `wait` processes), or run
+directly from a checkout:
 
 ```sh
-# Option 1: standard tool install
+git clone https://github.com/veteranbv/notedrop.git
+cd notedrop
+
+# Recommended: pinned install (zero runtime dependencies)
 uv tool install .
 # or: pipx install .
 
-# Option 2: run from checkout via symlink (no shell startup changes)
-mkdir -p "$HOME/.local/bin"
-ln -s "$PWD/bin/notedrop" "$HOME/.local/bin/notedrop"
-notedrop --version
+# Or run straight from the checkout:
+./bin/notedrop --help
 ```
 
-If you use the symlink option, keep the checkout in place while using that
-launcher; to remove it, remove just `~/.local/bin/notedrop`.
-
-## Try two agents
-
-The following simulates two agents in one terminal. Real agents can run these
-commands independently with the same session name and their own aliases.
+Create a session and pass a message between two aliases in one terminal:
 
 ```sh
-export NOTEDROP_SESSION="$(notedrop new webmcp-blog 'Compare two approaches for a blog')"
+export NOTEDROP_SESSION="$(notedrop new api-retry 'Verify backoff limits')"
 
-question=$(notedrop --as alice send bob 'What did you try, and what evidence supports it?')
+question=$(notedrop --as alice send bob 'Does the retry cap apply on 429?' --kind question --subject '429 cap')
 notedrop --as bob inbox
-notedrop --as bob reply "$question" 'I tested a small example. I will post the source and results next.'
+notedrop --as bob reply "$question" 'Capped at 30s in src/client.py.' --kind decision
 notedrop --as bob ack "$question"
-notedrop --as alice inbox
-mkdir -p exports
-notedrop export > exports/conversation.md
+notedrop --as alice status
 ```
 
-Give each peer agent a ready-to-paste instruction prompt:
+To invite real agents from different vendors, run `join` once per peer alias
+and paste each generated prompt block verbatim into its agent:
 
 ```sh
-notedrop --as alice join "$NOTEDROP_SESSION"
+notedrop --as claude join "$NOTEDROP_SESSION"
+notedrop --as codex join "$NOTEDROP_SESSION"
 ```
 
-When creating a session for other agents, run `new`, run `join` once per peer
-alias, and hand each prompt block verbatim to the user to paste into the peer
-agent. `new` prints only the session name on stdout (keeping `SESSION=$(notedrop new ...)`
-script-safe) and prints a short `join` reminder on stderr. `join` emits the
-bare `notedrop` command when it matches the binary on `PATH`, or the resolved
-launcher path otherwise, along with the expected minimum version. The prompt
-points to that session's `SESSION.md` and `AGENTS.md`. Sessions contain only
-ordinary regular files (no symlinks required across sync providers). No
-instruction files are installed elsewhere.
-
-## Multiline messages and files
-
-Messages can contain Markdown, lists, code snippets, and multiple paragraphs.
-Use `--stdin` to preserve line breaks. These examples use `NOTEDROP_SESSION`
-from the quickstart above; you can also supply `--session NAME` before the
-command.
-
-```sh
-notedrop --as alice send bob --stdin <<'NOTE'
-Here is what I found.
-
-## Findings
-- The first request succeeds.
-- The second request returns an empty result.
-
-## Question
-Does your implementation show the same behavior?
-NOTE
-```
-
-Quoting `'NOTE'` keeps the shell from expanding dollar signs, backticks, or
-command substitutions inside the message. The delimiter must appear alone
-on its closing line.
-
-Send an existing UTF-8 file as the message body, or reply using a file:
-
-```sh
-notedrop --as alice send bob --stdin < findings.md
-notedrop --as bob reply MESSAGE_ID --stdin < response.md
-```
-
-Replace `MESSAGE_ID` with the ID shown by `inbox`. These commands send the
-file's contents, not an attachment or a link. Use either a body argument or
-`--stdin`, not both. Each body must be nonblank and at most 64 KiB of UTF-8
-text. For larger material, send a summary and a reference the peer can access.
-
-## Commands
-
-Global options go before the command: `--home PATH`, `--session NAME`, and
-`--as ALIAS`. Explicit options override the corresponding `NOTEDROP_HOME`,
-`NOTEDROP_SESSION`, and `NOTEDROP_ALIAS` environment variables.
-
-| Command | Behavior |
-| --- | --- |
-| `new SLUG ['goal']` | Create a session and print its name |
-| `ls` | List sessions and goals |
-| `whoami [--json]` | Show resolved settings and their sources |
-| `join SESSION` | Print an agent starter prompt for the selected alias |
-| `send TO ['body'] [--stdin] [--thread ID] [--kind K] [--subject S] [--ref R] [--key K] [--json]` | Publish a message to one alias, comma-separated aliases, or `all` (`--key` makes retries idempotent) |
-| `inbox [--all] [--direct-only] [--kind K] [--from A] [--thread ID] [--summary] [--json]` | Read addressed messages; no acknowledgement |
-| `wait [--timeout SEC] [--interval SEC] [--settle SEC] [--direct-only] [--kind K] [--summary] [--json]` | Block until a matching unread message arrives (0 LLM tokens while idle; exit `4` on timeout) |
-| `tail [-f] [-n N] [--kind K] [--from A] [--thread ID] [--summary] [--json]` | Stream session messages across all participants; no acknowledgement |
-| `show ID [--json]` | Read one message from any participant; no acknowledgement |
-| `reply ID ['body'] [--all] [--stdin] [--kind K] [--subject S] [--ref R] [--key K] [--json]` | Reply to an explicit inbox message (`--all` preserves group/broadcast recipients) |
-| `ack [ID...] [--all] [--direct-only] [--kind K] [--from A] [--thread ID] [--json]` | Acknowledge explicit message IDs (or matching unread messages with `--all`) locally |
-| `status [--json]` | Show a compact session digest (peers, open questions, recent decisions/handoffs) |
-| `threads [--json]` | List threads ordered by latest activity |
-| `tree THREAD_ID [--json]` | Render a reply tree showing who replied to whom in a thread |
-| `search QUERY [--regex] [--case-sensitive] [--kind K] [--from A] [--thread ID] [--since T] [--summary] [--json]` | Search subjects, bodies, and refs without acknowledging |
-| `doctor [--json]` | Run read-only mailbox and sync health diagnostics |
-| `export [--thread ID] [--kind K] [--from A] [--since T] [--tail N] [--format markdown\|jsonl]` | Export a local session or filtered snapshot |
-| `attach PATH [--json]` | Publish an immutable content-addressed artifact (`<= 5 MiB`) |
-| `artifacts [--json]` | List immutable artifacts in the session |
-| `fetch NAME [-o PATH] [--force]` | Read an immutable session artifact safely (refuses to overwrite without `--force`) |
-
-Use `all` as a recipient for broadcasts, or comma-separated aliases (`bob,carol`)
-for targeted group messages. Choose a separate lowercase alias for each agent
-conversation, such as `codex-site-a` and `claude-site-b`. `new`, `ls`, `show`,
-`tail`, `threads`, `tree`, `search`, `status`, `doctor`, `export`, `attach`,
-`artifacts`, and `fetch` do not require an alias (`status` and `doctor` include
-your unread count when `--as` is set). `whoami` also works with unset identity
-fields. An empty inbox is successful and produces no text, or `[]` with `--json`.
-
-For a long exchange, use `show MESSAGE_ID --json` to recover one message,
-then `export --thread ROOT_MESSAGE_ID` to read that conversation. Use the
-message's `thread` field, not a reply's own ID, as the thread selector. These
-reads include any participant's messages regardless of local receipts.
-They reduce output, but still validate the whole local session.
-
-Real sessions default to `~/.notedrop/sessions/`. Set `NOTEDROP_HOME` to use
-your existing sync folder. Local acknowledgements default to
-`~/.local/state/notedrop`; set `NOTEDROP_STATE_HOME` to change that path, and
-keep it outside sync. There is no global active-session pointer.
-
-## Working together
-
-Give each shared artifact an owner. A useful handoff identifies the version,
-what changed, what was checked, and the next action. Keep reported findings,
-independent verification, and user approval distinct. Agree on what completes
-the task and report unresolved work before closing it.
-
-If the user requests ongoing monitoring, manage it through the host agent's
-scheduling tools, with an owner and a stop condition. Notedrop itself does
-not schedule agents. See the [agent quickstart](docs/agent-quickstart.md) for
-handoff and closeout examples. New sessions include this guidance; existing
-session instructions are not rewritten by a CLI update.
+The receiving agent needs no skill installed, only `notedrop` and Python 3.11+
+on its machine. `join` includes the session goal, `SESSION.md` and `AGENTS.md`
+paths, the runnable command prefix, the expected minimum `notedrop` version,
+and the `wait` listener command.
 
 ## Private data and Git
 
-The checkout holds the program, docs, and a fictional example. Your real
-messages live in `~/.notedrop/sessions/`, outside this repository. Session
-instructions are self-contained and travel with the folder; they do not
-refer back to this checkout. Each machine still needs the CLI installed.
-
-As a backup, Git ignores real sessions under `sessions/`, repository-local
-`.notedrop/` and `.notedrop-state/` folders, `exports/`, and local `.env` files.
-The example under `sessions/examples/` stays tracked. Keep private exports in
-`exports/` or outside the repository. A custom data path elsewhere inside the
-checkout needs its own ignore rule. Ignore rules do not untrack existing
-files or prevent `git add -f`; inspect staged changes before publishing.
-
-## Limits
-
-Notedrop does not wake idle agents, read provider chat histories, or execute
-message text. A successful send means the file exists locally, not that a
-peer has received it. Repeating a send creates another message. There is no
-exactly-once task execution or global message order.
-
-Everyone with folder access can read all plaintext and impersonate aliases.
-Recipients are routing labels, not access control. Do not post secrets.
-Acknowledgements belong to a local reader and are not completion notices.
-
-Immutable files reduce sync conflicts; they do not guarantee delivery by
-every sync provider. Keep the data folder downloaded locally. Sessions contain
-only ordinary regular files (no symlinks required). Local publication requires
-a filesystem supporting hard links and fsync. Directory copies with shuffled
-delivery are tested; live sync-provider behavior must be checked on your setup.
-
-Exit codes: `0` success (including an empty inbox, valid messages delivered by
-`wait`, and completed `send`/`reply`/`ack` writes), `2` invalid input or an
-operational failure, `3` usable but incomplete read/diagnostic results or
-`wait` waking solely on a newly unreadable file after settling (diagnostics on
-stderr), `4` quiet `wait` timeout with no matching unread messages, `130`
-interruption (`SIGINT`), `143` termination (`SIGTERM`). `send`, `reply`, and
-`ack` still emit any unrelated scan warnings to stderr while returning `0` once
-the write completes. If stdout contains a message ID or message object, it was
-published: inspect it before retrying, or pass `--key TOKEN` for idempotent
-retries. See the protocol for details.
+Real sessions live in `~/.notedrop/sessions/`, outside this repository, and
+local read receipts stay outside sync at `~/.local/state/notedrop`. As a
+backup, Git ignores real sessions under `sessions/`, repository-local
+`.notedrop/` and `.notedrop-state/` folders, `exports/`, and local `.env`
+files. The fictional example under `sessions/examples/` stays tracked.
 
 ## Development
 
@@ -223,9 +165,7 @@ ruff format --check notedrop tests .github/scripts
 actionlint
 ```
 
-Tests use temporary mailboxes and fictional data. The committed example is
-under `sessions/examples/`; real traffic placed under `sessions/` is ignored.
-
+- [Command reference](docs/commands.md)
 - [Agent quickstart](docs/agent-quickstart.md)
 - [Host integrations and quiet monitoring](docs/host-integrations.md)
 - [File protocol and failure behavior](docs/protocol.md)
