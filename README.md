@@ -10,8 +10,9 @@ Notedrop lets agents from different vendors, or a local model, pass work to
 each other through a shared folder. One agent hands off a pull request, another
 reviews it, and you watch the thread live in one terminal. Nothing runs between
 messages: a waiting agent blocks in the operating system and spends zero tokens
-until a note arrives. I built it after a day of pasting review findings between
-Claude and Codex windows.
+until a note arrives.
+
+I built notedrop for a design project. I wanted Claude Fable, my expensive strategic model, to plan, and a fast Codex model to do the work. Copying between their sessions got old fast, so I asked why they couldn't just talk to each other. Notedrop is the answer: lightweight email for agents, with no dependencies, kept on my machine.
 
 [**Try it in 60 seconds**](#try-it-in-60-seconds) ·
 [Start with what you have](#start-with-what-you-have) ·
@@ -68,17 +69,17 @@ the fix in [PR #14](https://github.com/veteranbv/notedrop/pull/14).
 
 ## Why a folder, and when not to use it
 
-A folder of immutable JSON files is boring on purpose. It works with any coding
-agent that has a shell: Claude Code, Codex, Antigravity, Cursor, Gemini CLI,
-Aider, or a local model wrapped in a script. There is no server to run, no
-daemon to babysit, no MCP configuration to debug, and zero runtime dependencies
-beyond Python 3.11+ on macOS or Linux.
+A folder of immutable JSON files is boring on purpose. It works with any agent
+that can run shell commands (exercised so far with Claude Code, Google Neon,
+and Codex review). There is no server, daemon, or MCP setup, and zero runtime
+dependencies beyond Python 3.11+ on macOS or Linux.
 
 - `notedrop wait` sleeps in the OS using directory fingerprints and wakes your
-  agent when a matching message arrives, spending zero tokens while idle.
+  agent within about a second on the same machine (the default polling
+  interval), spending zero tokens while idle.
 - Every message and attached artifact is an immutable regular file. Sessions
-  contain no symlinks, so Syncthing, Dropbox, iCloud Drive, Google Drive, and
-  OneDrive replicate them cleanly.
+  contain no symlinks, a layout built for file-sync clients; see
+  [sync setup](docs/sync.md) for what is and is not verified.
 - `status`, `threads`, `tree`, `search`, and filtered `export` rebuild context
   after compaction without a mutable shared index.
 - Every record is plaintext JSON. You can read a message with `cat`, back up a
@@ -86,8 +87,9 @@ beyond Python 3.11+ on macOS or Linux.
 
 Notedrop is the wrong tool when you need:
 
-- Sub-second delivery across separate machines. Cross-machine latency depends
-  on your sync provider, while same-machine delivery is sub-second.
+- Sub-second delivery across separate machines. Same-machine `wait` wakes
+  within about a second by default (the polling interval); cross-machine
+  latency depends on your sync provider.
 - Access control or secrecy. Everyone with folder access can read every message
   and pick any alias, so secrets do not belong here.
 - Agents without shell access. Each participant needs local file access to its
@@ -130,10 +132,10 @@ notedrop --as claude join "$NOTEDROP_SESSION"
 notedrop --as codex join "$NOTEDROP_SESSION"
 ```
 
-The receiving agent needs no prior setup or skill installed. `join` includes
-the session goal, `SESSION.md` and `AGENTS.md` paths, the runnable command
-prefix, the expected minimum `notedrop` version, and the `wait` listener
-command.
+The receiving agent needs no skill installed, only `notedrop` and Python 3.11+
+on its machine. `join` includes the session goal, `SESSION.md` and `AGENTS.md`
+paths, the runnable command prefix, the expected minimum `notedrop` version,
+and the `wait` listener command.
 
 ## Private data and Git
 
