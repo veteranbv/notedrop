@@ -7,6 +7,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -40,12 +42,13 @@ class MailboxTest(unittest.TestCase):
         path.write_text(json.dumps(message), encoding="utf-8")
         return path
 
-    def test_session_layout_and_symlink(self):
+    def test_session_layout_and_regular_files(self):
         self.assertRegex(self.session, r"^\d{8}-\d{4}-test-job-[0-9a-f]{8}$")
         self.assertEqual(self.store.metadata(self.session)["goal"], "Compare two approaches")
-        self.assertTrue((self.path / "CLAUDE.md").is_symlink())
-        self.assertEqual(os.readlink(self.path / "CLAUDE.md"), "AGENTS.md")
-        self.assertEqual((self.path / "CLAUDE.md").read_text(), AGENT_GUIDE)
+        self.assertFalse((self.path / "CLAUDE.md").exists())
+        self.assertFalse((self.path / "CLAUDE.md").is_symlink())
+        self.assertTrue((self.path / "AGENTS.md").is_file())
+        self.assertEqual((self.path / "AGENTS.md").read_text(), AGENT_GUIDE)
         self.assertFalse((self.store.home / "INDEX.md").exists())
         self.assertIn("(Not supplied.", (self.path / "SESSION.md").read_text())
 
@@ -99,10 +102,10 @@ class MailboxTest(unittest.TestCase):
 
     def test_message_collision_never_overwrites(self):
         first = self.send("Original")
-        next_id = uuid.uuid4()
-        with patch("notedrop.store.uuid.uuid4", side_effect=[uuid.UUID(first["id"]), next_id]):
+        next_id = uuid.uuid4().hex
+        with patch("notedrop.store.uuid7_hex", side_effect=[first["id"], next_id]):
             second = self.send("New")
-        self.assertEqual(second["id"], next_id.hex)
+        self.assertEqual(second["id"], next_id)
         self.assertEqual(
             json.loads((self.messages / f"{first['id']}.json").read_text())["body"], "Original"
         )
@@ -110,10 +113,10 @@ class MailboxTest(unittest.TestCase):
     def test_destination_symlink_never_followed_or_replaced(self):
         outside = self.root / "outside"
         outside.write_text("keep")
-        chosen = uuid.uuid4()
-        target = self.messages / f"{chosen.hex}.json"
+        chosen = uuid.uuid4().hex
+        target = self.messages / f"{chosen}.json"
         target.symlink_to(outside)
-        with patch("notedrop.store.uuid.uuid4", return_value=chosen), self.assertRaises(Error):
+        with patch("notedrop.store.uuid7_hex", return_value=chosen), self.assertRaises(Error):
             self.send()
         self.assertTrue(target.is_symlink())
         self.assertEqual(outside.read_text(), "keep")
@@ -251,7 +254,7 @@ class MailboxTest(unittest.TestCase):
         first = self.send("Question one")
         self.send("Question two", sender="carol")
         reply, warnings = self.store.reply(self.session, "bob", first["id"], "Answer one")
-        self.assertEqual(reply["to"], "alice")
+        self.assertEqual(reply["to"], ["alice"])
         self.assertEqual(reply["thread"], first["thread"])
         self.assertEqual(reply["in_reply_to"], first["id"])
         self.assertEqual(warnings, [])
@@ -299,12 +302,20 @@ class MailboxTest(unittest.TestCase):
                 ("thread", "bad"),
                 ("session", "wrong"),
                 ("in_reply_to", 123),
+                ("to", "bob"),
+                ("to", []),
+                ("to", ["all", "bob"]),
+                ("to", ["bob", "bob"]),
+                ("kind", "unknown"),
+                ("subject", "line1\nline2"),
+                ("refs", "not-a-list"),
+                ("refs", ["bad\nref"]),
             )
         ):
             invalid = dict(good, id=uuid.uuid4().hex)
             invalid[field] = value
             self.write_record(invalid, f"invalid-{index}-{field}.json")
-        self.assertGreaterEqual(len(self.store.scan(self.session).warnings), 10)
+        self.assertGreaterEqual(len(self.store.scan(self.session).warnings), 18)
 
     def test_unbounded_or_ambiguous_json_is_rejected(self):
         self.send()
@@ -405,26 +416,201 @@ class MailboxTest(unittest.TestCase):
         third_messages.mkdir()
         shutil.copy2(peer_messages / f"{reply['id']}.json", third_messages)
         self.assertEqual(third.inbox(self.session, "alice").messages, [reply])
-        self.assertEqual(os.readlink(third.session_path(self.session) / "CLAUDE.md"), "AGENTS.md")
+        self.assertEqual((third.session_path(self.session) / "AGENTS.md").read_text(), AGENT_GUIDE)
+
+    def test_multi_recipient_routing_and_reply_all(self):
+        group = self.send(
+            "Coordinate API change",
+            sender="alice",
+            to=["bob", "carol"],
+            kind="question",
+            subject="API schema",
+            refs=["src/api.py@abc123"],
+        )
+        self.assertEqual(uuid.UUID(group["id"]).version, 7)
+        self.assertEqual(group["to"], ["bob", "carol"])
+        self.assertEqual(group["kind"], "question")
+        self.assertEqual(group["subject"], "API schema")
+        self.assertEqual(group["refs"], ["src/api.py@abc123"])
+        self.assertIn(group["id"], self.ids(reader="bob"))
+        self.assertIn(group["id"], self.ids(reader="carol"))
+        self.assertNotIn(group["id"], self.ids(reader="dave"))
+
+        reply_all, _ = self.store.reply(
+            self.session, "bob", group["id"], "Looks good to me", reply_all=True, kind="note"
+        )
+        self.assertEqual(reply_all["to"], ["alice", "carol"])
+        self.assertIn(reply_all["id"], self.ids(reader="alice"))
+        self.assertIn(reply_all["id"], self.ids(reader="carol"))
+        self.assertNotIn(reply_all["id"], self.ids(reader="bob"))
+
+        broadcast = self.send("Team announcement", sender="alice", to="all", kind="decision")
+        b_reply, _ = self.store.reply(
+            self.session, "bob", broadcast["id"], "Acknowledged by team", reply_all=True
+        )
+        self.assertEqual(b_reply["to"], ["all"])
+        self.assertIn(b_reply["id"], self.ids(reader="carol"))
+        self.assertEqual(
+            self.store.inbox(self.session, "carol", direct_only=True).messages,
+            [group, reply_all],
+        )
+
+        with self.assertRaises(Error):
+            self.send("Bad mix", to=["all", "bob"])
+
+    def test_wait_wakes_coalesces_burst_and_never_acks(self):
+        # Timeout when empty.
+        snap, timed_out = self.store.wait(self.session, "bob", timeout=0.15, interval=0.05)
+        self.assertTrue(timed_out)
+        self.assertEqual(snap.messages, [])
+
+        # Wakes on matching message and coalesces a burst within settle window.
+        def deliver_burst():
+            time.sleep(0.08)
+            self.send("FYI broadcast", sender="alice", to="all", kind="note")
+            time.sleep(0.05)
+            self.send("Urgent question 1", sender="alice", to="bob", kind="question")
+            time.sleep(0.05)
+            self.send("Urgent question 2", sender="carol", to="bob", kind="blocker")
+
+        worker = threading.Thread(target=deliver_burst)
+        worker.start()
+        try:
+            snap, timed_out = self.store.wait(
+                self.session,
+                "bob",
+                timeout=3.0,
+                interval=0.05,
+                settle=0.15,
+                kinds=["question", "blocker"],
+            )
+        finally:
+            worker.join()
+        self.assertFalse(timed_out)
+        self.assertEqual(len(snap.messages), 2)
+        self.assertEqual([m["kind"] for m in snap.messages], ["question", "blocker"])
+        # Wait must never acknowledge or create receipt state.
+        self.assertFalse(self.store.state_home.exists())
+
+    def test_status_and_threads_compute_open_questions_and_highlights(self):
+        q1 = self.send("First question?", sender="alice", to="bob", kind="question", subject="Q1")
+        q2 = self.send("Blocked on CI", sender="carol", to="alice", kind="blocker", subject="CI")
+        self.store.reply(self.session, "bob", q1["id"], "Answered", kind="decision")
+        self.send("Patch ready", sender="bob", to="alice", kind="handoff", subject="PR #1")
+
+        summaries, warnings = self.store.threads(self.session)
+        self.assertEqual(warnings, [])
+        self.assertEqual(len(summaries), 3)
+        by_thread = {item["thread"]: item for item in summaries}
+        self.assertEqual(by_thread[q1["thread"]]["open_questions"], 0)
+        self.assertEqual(by_thread[q2["thread"]]["open_questions"], 1)
+
+        digest, warnings = self.store.status(self.session, reader="alice")
+        self.assertEqual(warnings, [])
+        self.assertEqual(digest["message_count"], 4)
+        self.assertEqual(digest["thread_count"], 3)
+        self.assertEqual(digest["unread_count"], 3)
+        self.assertEqual([item["id"] for item in digest["open_questions"]], [q2["id"]])
+        self.assertEqual(
+            {item["kind"] for item in digest["recent_highlights"]}, {"decision", "handoff"}
+        )
+
+    def test_artifacts_are_immutable_content_addressed_and_symlink_safe(self):
+        src = self.root / "sample.diff"
+        src.write_bytes(b"diff --git a/x b/x\n+hello\n")
+        first = self.store.attach(self.session, src)
+        second = self.store.attach(self.session, src)
+        self.assertEqual(first, second)
+        self.assertTrue(first["ref"].startswith("artifact:"))
+        self.assertEqual(self.store.fetch_artifact(self.session, first["ref"]), src.read_bytes())
+
+        items, warnings = self.store.artifacts(self.session)
+        self.assertEqual(warnings, [])
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["name"], first["name"])
+
+        # Symlink inside artifacts/ is diagnosed and refused.
+        artifacts_dir = self.path / "artifacts"
+        outside = self.root / "secret.txt"
+        outside.write_text("do not read")
+        bad_link = artifacts_dir / ("0" * 16 + "-link.txt")
+        bad_link.symlink_to(outside)
+        items, warnings = self.store.artifacts(self.session)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(len(warnings), 1)
+        with self.assertRaises(OSError):
+            self.store.fetch_artifact(self.session, bad_link.name)
+        with self.assertRaises(Error):
+            self.store.fetch_artifact(self.session, "../session.json")
+
+    def test_idempotent_key_retries_and_rejects_mismatched_reuse(self):
+        first = self.send("Stable payload", sender="alice", to="bob", kind="handoff", key="req-1")
+        retry = self.send("Stable payload", sender="alice", to="bob", kind="handoff", key="req-1")
+        self.assertEqual(first, retry)
+        self.assertEqual(len(self.store.scan(self.session).messages), 1)
+        with self.assertRaisesRegex(Error, "Idempotency key"):
+            self.send("Different payload", sender="alice", to="bob", kind="handoff", key="req-1")
+
+        r1, _ = self.store.reply(self.session, "bob", first["id"], "Reply once", key="rep-1")
+        r2, _ = self.store.reply(self.session, "bob", first["id"], "Reply once", key="rep-1")
+        self.assertEqual(r1, r2)
+        self.assertEqual(len(self.store.scan(self.session).messages), 2)
+
+    def test_search_ack_matching_and_doctor(self):
+        m1 = self.send(
+            "Hit 429 rate limit",
+            sender="alice",
+            to="bob",
+            kind="blocker",
+            subject="Backoff tuning",
+            refs=["src/retry.py@111"],
+        )
+        m2 = self.send("All green now", sender="alice", to="bob", kind="note", subject="Status")
+
+        by_body = self.store.search(self.session, "RATE LIMIT")
+        self.assertEqual([m["id"] for m in by_body.messages], [m1["id"]])
+        by_ref = self.store.search(self.session, "retry.py")
+        self.assertEqual([m["id"] for m in by_ref.messages], [m1["id"]])
+        by_regex = self.store.search(self.session, r"\b429\b", regex=True)
+        self.assertEqual([m["id"] for m in by_regex.messages], [m1["id"]])
+        self.assertFalse(self.store.state_home.exists())
+
+        acked, warnings = self.store.ack_matching(self.session, "bob", kinds=["note"])
+        self.assertEqual(warnings, [])
+        self.assertEqual(acked, [m2["id"]])
+        self.assertEqual(self.ids(reader="bob"), {m1["id"]})
+
+        healthy = self.store.doctor(session=self.session, reader="bob")
+        self.assertTrue(healthy["ok"])
+        self.assertEqual(healthy["message_count"], 2)
+        self.assertEqual(healthy["unread_count"], 1)
+
+        (self.messages / ".leftover.tmp").write_text("partial")
+        (self.messages / "corrupt.json").write_text("{")
+        unhealthy = self.store.doctor(session=self.session, reader="bob")
+        self.assertFalse(unhealthy["ok"])
+        self.assertEqual(unhealthy["tmp_files"], [".leftover.tmp"])
+        self.assertEqual(len(unhealthy["issues"]), 1)
 
 
 class RepositoryTest(unittest.TestCase):
-    def test_root_symlink_and_example(self):
-        self.assertTrue((REPO / "CLAUDE.md").is_symlink())
-        self.assertEqual(os.readlink(REPO / "CLAUDE.md"), "AGENTS.md")
+    def test_example_has_no_symlinks_and_valid_guide(self):
+        self.assertFalse((REPO / "CLAUDE.md").exists())
+        self.assertFalse((REPO / "CLAUDE.md").is_symlink())
         with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary) / "home"
             (home / "sessions").mkdir(parents=True)
             examples = list((REPO / "sessions" / "examples").glob("20*"))
             self.assertEqual(len(examples), 1)
             example = examples[0]
-            shutil.copytree(example, home / "sessions" / example.name, symlinks=True)
+            self.assertFalse((example / "CLAUDE.md").exists())
+            shutil.copytree(example, home / "sessions" / example.name)
             store = Store(home, Path(temporary) / "state")
             result = store.scan(example.name)
             self.assertGreaterEqual(len(result.messages), 4)
             self.assertEqual(result.warnings, [])
             self.assertEqual(
-                (store.session_path(example.name) / "CLAUDE.md").read_text(), AGENT_GUIDE
+                (store.session_path(example.name) / "AGENTS.md").read_text(), AGENT_GUIDE
             )
 
     def test_gitignore_keeps_examples_and_ignores_real_traffic(self):

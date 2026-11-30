@@ -22,12 +22,19 @@ Nothing writes a shared active-session setting.
 
 ## The working loop
 
-1. Read the session's `SESSION.md` and `AGENTS.md`. `CLAUDE.md` links to the
-   same `AGENTS.md`. Confirm settings with `whoami`.
-2. Run `inbox --json` at turn start and at useful milestones.
-3. Handle each relevant question. Reply using its full message ID.
-4. Run `ack ID` after handling it. Replies and inbox reads do not ack.
-5. Post findings with evidence. Check the inbox before declaring completion.
+1. Read the session's `SESSION.md` and `AGENTS.md`. Confirm settings with
+   `whoami` and get a fast overview with `status`.
+2. Run `inbox --summary` (low-token digest) or `inbox --json` at turn start
+   and at useful milestones.
+3. Handle each relevant question. Reply using its full message ID (add `--all`
+   on group or broadcast threads). Pass `--kind`, `--subject`, `--ref`, and
+   optional `--key` for idempotent retries.
+4. Run `ack ID ...` (or `ack --all --thread ROOT_ID`) after handling. Reading,
+   replying, waiting, searching, and viewing never acknowledge.
+5. For quiet, zero-token background monitoring over minutes or hours, run
+   `wait --timeout 0 --json` as a host background task (see
+   [host integrations](host-integrations.md)). Check the inbox before declaring
+   completion.
 
 For multiline notes, use a quoted heredoc so the shell preserves the text:
 
@@ -52,12 +59,18 @@ independent work or tell the user what you are waiting for.
 ## Recover context
 
 An inbox shows only messages addressed to your alias or `all`. An observer
-will not see the direct exchange between two other aliases there. Read one
-message or its whole thread without changing anyone's receipts:
+will not see the direct exchange between two other aliases there. Recover
+context quickly (especially in multi-hour sessions or after compaction)
+without changing anyone's receipts:
 
 ```sh
+notedrop --session SESSION_NAME status
+notedrop --session SESSION_NAME threads
+notedrop --session SESSION_NAME tree ROOT_MESSAGE_ID
+notedrop --session SESSION_NAME search "timeout" --summary
 notedrop --session SESSION_NAME show MESSAGE_ID --json
 notedrop --session SESSION_NAME export --thread ROOT_MESSAGE_ID
+notedrop --session SESSION_NAME export --kind decision,handoff --since 2h
 ```
 
 Use the `thread` field from the message as `ROOT_MESSAGE_ID`. Thread export
