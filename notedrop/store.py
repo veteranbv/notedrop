@@ -608,6 +608,7 @@ class Store:
                             wait_settle = min(wait_settle, max(0.0, deadline - time.monotonic()))
                         if wait_settle > 0:
                             time.sleep(wait_settle)
+                        fingerprint = self.messages_fingerprint(session)
                         result = self.inbox(
                             session,
                             reader,
@@ -617,7 +618,9 @@ class Store:
                             sender=sender,
                             thread=thread,
                         )
-                    return result, False
+                    if result.messages:
+                        return result, False
+                    break
                 if not result.warnings or attempt == 2:
                     break
                 if deadline is not None:
@@ -896,13 +899,20 @@ class Store:
         return items, warnings
 
     def fetch_artifact(self, session, name):
-        """Read an immutable artifact's bytes safely without following symlinks."""
+        """Read an immutable artifact's bytes safely and verify its content digest."""
         self.metadata(session)
         clean = name.removeprefix("artifact:")
         checked(clean, ARTIFACT_NAME, "artifact name")
         component(clean)
         with directory(self.home, "sessions", session, "artifacts") as fd:
-            return read_bytes(fd, clean, ARTIFACT_LIMIT)
+            data = read_bytes(fd, clean, ARTIFACT_LIMIT)
+        expected_prefix = clean.split("-", 1)[0]
+        actual_prefix = hashlib.sha256(data).hexdigest()[:16]
+        if actual_prefix != expected_prefix:
+            raise Error(
+                f"Artifact {clean!r} failed digest verification; file may be truncated or corrupted"
+            )
+        return data
 
     def search(
         self,

@@ -703,6 +703,37 @@ class MailboxTest(unittest.TestCase):
         self.assertEqual([m["id"] for m in scanned], [m["id"] for m in sent])
         self.assertEqual([m["body"] for m in scanned], [f"msg-{i}" for i in range(12)])
 
+    def test_fetch_artifact_rejects_corrupted_or_truncated_content(self):
+        src = self.root / "report.bin"
+        src.write_bytes(b"complete artifact content")
+        info = self.store.attach(self.session, src)
+        artifact_path = self.path / "artifacts" / info["name"]
+        artifact_path.write_bytes(b"truncated")
+        with self.assertRaisesRegex(Error, "digest verification"):
+            self.store.fetch_artifact(self.session, info["ref"])
+
+    def test_wait_resumes_when_post_settle_rescan_is_empty(self):
+        real_sleep = time.sleep
+        first_msg = None
+        acked_during_settle = False
+
+        def intercept_sleep(seconds):
+            nonlocal first_msg, acked_during_settle
+            if first_msg is None:
+                first_msg = self.send("Will be acked during settle", sender="alice", to="bob")
+            elif not acked_during_settle and abs(seconds - 0.12) < 0.05:
+                acked_during_settle = True
+                self.store.ack(self.session, "bob", [first_msg["id"]])
+            real_sleep(min(seconds, 0.02))
+
+        with patch("notedrop.store.time.sleep", side_effect=intercept_sleep):
+            snap, timed_out = self.store.wait(
+                self.session, "bob", timeout=0.18, interval=0.05, settle=0.12
+            )
+        self.assertTrue(acked_during_settle)
+        self.assertTrue(timed_out)
+        self.assertEqual(snap.messages, [])
+
 
 class RepositoryTest(unittest.TestCase):
     def test_example_has_no_symlinks_and_valid_guide(self):
