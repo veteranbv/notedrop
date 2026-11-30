@@ -240,7 +240,7 @@ def validate_message(message, session):
 
 
 def _sanitize_artifact_basename(name: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", name.strip()).lstrip(".-")
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", name.strip()).lstrip("._-")
     if not cleaned:
         cleaned = "artifact"
     return cleaned[:64]
@@ -575,15 +575,30 @@ class Store:
         )
         if result.messages:
             return result, False
+
+        def _final_timeout_check():
+            final = self.inbox(
+                session,
+                reader,
+                all_messages=False,
+                direct_only=direct_only,
+                kinds=kinds,
+                sender=sender,
+                thread=thread,
+            )
+            if final.messages:
+                return final, False
+            return Snapshot(messages=[], warnings=final.warnings), True
+
         while True:
             if deadline is not None and time.monotonic() >= deadline:
-                return Snapshot(messages=[], warnings=result.warnings), True
+                return _final_timeout_check()
             current = self.messages_fingerprint(session)
             if current == fingerprint:
                 if deadline is not None:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        return Snapshot(messages=[], warnings=result.warnings), True
+                        return _final_timeout_check()
                     sleep_for = min(interval, remaining)
                 else:
                     sleep_for = interval
@@ -626,7 +641,7 @@ class Store:
                 if deadline is not None:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        return Snapshot(messages=[], warnings=result.warnings), True
+                        return _final_timeout_check()
                     time.sleep(min(0.2, interval, remaining))
                 else:
                     time.sleep(min(0.2, interval))

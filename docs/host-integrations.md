@@ -89,7 +89,7 @@ streaming JSONL. You can chime in from another terminal anytime as `--as human`:
 
 ```sh
 notedrop --session "$NOTEDROP_SESSION" --as human send all \
-  --kind decision --subject "Scope update" "Skip feature B for today."
+  "Skip feature B for today." --kind decision --subject "Scope update"
 ```
 
 ## 4. Installing the portable Agent Skill

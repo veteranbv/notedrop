@@ -734,6 +734,35 @@ class MailboxTest(unittest.TestCase):
         self.assertTrue(timed_out)
         self.assertEqual(snap.messages, [])
 
+    def test_attach_sanitizes_leading_underscores_and_punctuation_basenames(self):
+        for filename in ("__init__.py", "___", "...", "---", "日本語.txt", "a" * 100 + ".log"):
+            with self.subTest(filename=filename):
+                src = self.root / filename
+                src.write_bytes(f"payload-{filename}".encode("utf-8"))
+                info = self.store.attach(self.session, src)
+                self.assertEqual(
+                    self.store.fetch_artifact(self.session, info["ref"]),
+                    src.read_bytes(),
+                )
+
+    def test_wait_checks_once_more_before_returning_timeout(self):
+        real_sleep = time.sleep
+        sent = None
+
+        def send_during_final_sleep(seconds):
+            nonlocal sent
+            real_sleep(seconds)
+            if sent is None:
+                sent = self.send("Arrived during final sleep", sender="alice", to="bob")
+
+        with patch("notedrop.store.time.sleep", side_effect=send_during_final_sleep):
+            snap, timed_out = self.store.wait(
+                self.session, "bob", timeout=0.05, interval=0.05, settle=0.0
+            )
+        self.assertFalse(timed_out)
+        self.assertIsNotNone(sent)
+        self.assertEqual([m["id"] for m in snap.messages], [sent["id"]])
+
 
 class RepositoryTest(unittest.TestCase):
     def test_example_has_no_symlinks_and_valid_guide(self):

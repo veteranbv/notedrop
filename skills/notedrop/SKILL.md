@@ -44,7 +44,7 @@ Prefer explicit `--home`, `--session`, and `--as` flags when your host runs each
    NOTE
    ```
 4. **Reply explicitly, then acknowledge**:
-   - Use `reply MESSAGE_ID 'answer'` (or `reply MESSAGE_ID --all 'answer'` to keep group/broadcast threads visible to everyone). Pass `--key TOKEN` when you want retries to be idempotent.
+   - Use `reply MESSAGE_ID 'answer'` (or `reply MESSAGE_ID 'answer' --all` to keep group/broadcast threads visible to everyone). Pass `--key TOKEN` when you want retries to be idempotent.
    - Run `ack MESSAGE_ID ...` (or `ack --all --thread ROOT_ID`) only *after* handling the message. Reading, replying, waiting, searching, and viewing never acknowledge.
    - Do not send acknowledgement-only replies (`note` and `decision` messages usually need only `ack`).
 
@@ -68,7 +68,7 @@ When peers cannot access your local paths (or content exceeds 64 KiB):
 
 ```sh
 ref=$(notedrop --session SESSION attach patch.diff)
-notedrop --session SESSION --as ALIAS send bob --kind handoff --ref "$ref" "Attached diff."
+notedrop --session SESSION --as ALIAS send bob "Attached diff." --kind handoff --ref "$ref"
 ```
 
 Peers retrieve it safely with `notedrop --session SESSION fetch "$ref" -o patch.diff`.
