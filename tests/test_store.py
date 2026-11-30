@@ -676,7 +676,8 @@ class MailboxTest(unittest.TestCase):
         def churn():
             i = 0
             while not stop.is_set():
-                (self.messages / f"partial-{i % 4}.json").write_text("{")
+                # Valid messages to another peer keep changing the directory fingerprint.
+                self.send(f"other-{i}", sender="alice", to="carol")
                 i += 1
                 time.sleep(0.01)
 
@@ -762,6 +763,74 @@ class MailboxTest(unittest.TestCase):
         self.assertFalse(timed_out)
         self.assertIsNotNone(sent)
         self.assertEqual([m["id"] for m in snap.messages], [sent["id"]])
+
+    def test_newer_schema_version_reports_upgrade_hint(self):
+        future = self.send("Future")
+        future_rec = dict(future, v=3, id=uuid.uuid4().hex)
+        self.write_record(future_rec)
+        snap = self.store.scan(self.session)
+        self.assertTrue(any("upgrade notedrop" in w for w in snap.warnings))
+
+    def test_wait_wakes_on_new_unreadable_file_and_ignores_preexisting(self):
+        # Pre-existing unreadable file must not wake wait or cause a re-wake loop.
+        (self.messages / "preexisting-bad.json").write_text("{", encoding="utf-8")
+        snap, timed_out = self.store.wait(
+            self.session, "bob", timeout=0.12, interval=0.05, settle=0.05
+        )
+        self.assertTrue(timed_out)
+        self.assertEqual(snap.messages, [])
+
+        # Newly arriving unreadable file that persists across settle wakes wait with warnings.
+        real_sleep = time.sleep
+        dropped = False
+
+        def drop_on_first_sleep(seconds):
+            nonlocal dropped
+            if not dropped:
+                dropped = True
+                (self.messages / "new-v3.json").write_text(
+                    json.dumps({"v": 3, "id": "a" * 32}), encoding="utf-8"
+                )
+            real_sleep(min(seconds, 0.02))
+
+        with patch("notedrop.store.time.sleep", side_effect=drop_on_first_sleep):
+            snap, timed_out = self.store.wait(
+                self.session, "bob", timeout=2.0, interval=0.05, settle=0.05
+            )
+        self.assertFalse(timed_out)
+        self.assertEqual(snap.messages, [])
+        self.assertTrue(any("upgrade notedrop" in w for w in snap.warnings))
+
+        # Re-arming wait after that file exists does not re-wake on it.
+        snap2, timed_out2 = self.store.wait(
+            self.session, "bob", timeout=0.12, interval=0.05, settle=0.05
+        )
+        self.assertTrue(timed_out2)
+        self.assertEqual(snap2.messages, [])
+
+    def test_wait_rescans_when_valid_message_arrives_on_third_settle(self):
+        real_sleep = time.sleep
+        step = 0
+        valid_msg = None
+
+        def mutate_each_settle(seconds):
+            nonlocal step, valid_msg
+            step += 1
+            if step == 1:
+                (self.messages / "syncing.json").write_text("{", encoding="utf-8")
+            elif step in (2, 3):
+                (self.messages / "syncing.json").write_text("{" * step, encoding="utf-8")
+            elif step == 4:
+                valid_msg = self.send("Arrived on third settle", sender="alice", to="bob")
+            real_sleep(min(seconds, 0.01))
+
+        with patch("notedrop.store.time.sleep", side_effect=mutate_each_settle):
+            snap, timed_out = self.store.wait(
+                self.session, "bob", timeout=2.0, interval=0.05, settle=0.02
+            )
+        self.assertFalse(timed_out)
+        self.assertIsNotNone(valid_msg)
+        self.assertEqual([m["id"] for m in snap.messages], [valid_msg["id"]])
 
 
 class RepositoryTest(unittest.TestCase):

@@ -53,7 +53,15 @@ notedrop --session "$NOTEDROP_SESSION" --as worker-a \
 ```
 
 Use `--timeout 300` for a bounded wait; exit code `4` indicates a quiet
-timeout with no matching unread messages.
+timeout with no matching unread messages. `wait` exits `0` when valid unread
+messages are delivered (even if unrelated scan warnings appear on stderr) and
+exits `3` only when it wakes solely because a newly arrived file remained
+unreadable after settling.
+
+For live multi-agent sessions, run an installed or pinned `notedrop` binary
+(`uv tool install .` or `pipx install .`) instead of invoking `bin/notedrop`
+from a checkout you are actively modifying, so code changes do not shift under
+long-running `wait` processes.
 
 ## 2. Lifecycle hooks (`inbox --summary`)
 

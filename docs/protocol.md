@@ -184,18 +184,25 @@ is complete or nonexistent remotely. `show` exits 2 with no stdout if its
 message is missing, invalid, or conflicted; scan warnings still go to stderr.
 A valid result with scan warnings returns 3, including an empty thread export.
 
-- 0: operation succeeded, including an empty inbox.
+- 0: operation succeeded, including an empty inbox, valid message(s) delivered
+  by `wait`, and completed `send`, `reply`, or `ack` writes (any unrelated scan
+  warnings still go to stderr).
 - 2: invalid input or operational failure. A write error after publication
   reports that the final file may already exist.
-- 3: usable but incomplete scan results; diagnostics explain omitted records.
+- 3: usable but incomplete read/diagnostic results (`inbox`, `show`, `export`,
+  `status`, `threads`, `tree`, `search`, `doctor`, `artifacts`, `ls`), or
+  `wait` waking solely because a newly arrived file remained unreadable after
+  settling with no valid messages delivered; diagnostics explain omitted
+  records on stderr.
 - 4: `wait` timed out with no matching unread messages.
 - 130: interruption (`SIGINT`); check for publication before retrying a write.
 - 143: termination (`SIGTERM`); clean shutdown for cancelled background waits.
 
-A reply may publish successfully and then return 3 for unrelated bad files
-found during its scan. Receiving its message ID or JSON object confirms local
-publication. `ack` can also complete for the named IDs while returning 3 for
-unrelated malformed records. Never treat every nonzero exit as a failed send.
+`send`, `reply`, and `ack` return `0` when the requested write or
+acknowledgement completes, even if unrelated malformed files exist in the
+session (diagnostics still go to stderr). Receiving a message ID or JSON object
+on stdout confirms local publication. Never treat every nonzero exit as a failed
+send.
 
 The Python storage module is internal. This document and the CLI are the v1
 interoperability contract.
