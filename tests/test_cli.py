@@ -202,8 +202,11 @@ class CLITest(unittest.TestCase):
     def test_source_launcher_works_through_symlink_outside_checkout(self):
         executable = self.root / "notedrop"
         executable.symlink_to(REPO / "bin" / "notedrop")
+        from notedrop import __version__
+
         self.assertIn(
-            "notedrop 0.1.0", self.run_cli("--version", launcher=executable, cwd=self.root).stdout
+            f"notedrop {__version__}",
+            self.run_cli("--version", launcher=executable, cwd=self.root).stdout,
         )
         self.run_cli("--as", "bob", "inbox", "--json", launcher=executable, cwd=self.root)
 
@@ -566,45 +569,56 @@ class CLITest(unittest.TestCase):
                 res = self.run_cli(*cmd, code=3)
                 self.assertIn("warning" if cmd[0] != "doctor" else "", res.stderr)
 
-        # Wait waking solely on a newly arriving unreadable file exits 3.
-        def drop_late_bad():
-            time.sleep(0.08)
+        # Wait waking solely on a newly arriving unreadable file exits 3 (synchronized readiness).
+        ready = self.root / "wait-unreadable-ready"
+        harness = (
+            "import pathlib, sys, time, notedrop.cli, notedrop.store; "
+            "ready = pathlib.Path(sys.argv[1]); "
+            "real_sleep = time.sleep; "
+            "notedrop.store.time.sleep = lambda s: (ready.write_text('1'), real_sleep(s))[1]; "
+            "raise SystemExit(notedrop.cli.main("
+            "['--as', 'bob', 'wait', '--timeout', '5', '--interval', '0.05', "
+            "'--settle', '0.05', '--json']))"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", harness, str(ready)],
+            env=self.env,
+            cwd=REPO,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while not ready.exists():
+                self.assertIsNone(proc.poll(), "wait exited before reaching wait loop")
+                self.assertLess(time.monotonic(), deadline, "wait did not become ready")
+                time.sleep(0.01)
             (messages_dir / "late-future.json").write_text(
                 json.dumps({"v": 3, "id": "b" * 32}), encoding="utf-8"
             )
-
-        import threading
-
-        worker = threading.Thread(target=drop_late_bad)
-        worker.start()
-        try:
-            res = self.run_cli(
-                "--as",
-                "bob",
-                "wait",
-                "--timeout",
-                "2",
-                "--interval",
-                "0.05",
-                "--settle",
-                "0.08",
-                "--json",
-                code=3,
-            )
+            stdout, stderr = proc.communicate(timeout=5)
         finally:
-            worker.join()
-        self.assertEqual(json.loads(res.stdout), [])
-        self.assertIn("upgrade notedrop", res.stderr)
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        self.assertEqual(proc.returncode, 3, stderr)
+        self.assertEqual(json.loads(stdout), [])
+        self.assertIn("upgrade notedrop", stderr)
 
     def test_new_stderr_hint_join_launcher_and_help_exit_codes(self):
-        created = self.run_cli("new", "onboarding-check", "Test onboarding")
+        custom_home = self.root / "custom-mail"
+        created = self.run_cli("--home", str(custom_home), "new", "onboarding-check", "Test")
         session_name = created.stdout.strip()
         self.assertRegex(session_name, r"^\d{8}-\d{4}-onboarding-check-[0-9a-f]{8}$")
         self.assertIn(f"join {session_name}", created.stderr)
+        self.assertIn(str(custom_home.resolve()), created.stderr)
 
         # When invoked via bin/notedrop with no notedrop on PATH, join emits the resolved launcher.
         clean_env = dict(self.env, PATH=str(Path(sys.executable).parent))
         joined = self.run_cli(
+            "--home",
+            str(custom_home),
             "--as",
             "peer",
             "join",
@@ -612,8 +626,10 @@ class CLITest(unittest.TestCase):
             env=clean_env,
             launcher=REPO / "bin" / "notedrop",
         )
+        from notedrop import __version__
+
         self.assertIn(str((REPO / "bin" / "notedrop").resolve()), joined.stdout)
-        self.assertIn("This session expects notedrop >=", joined.stdout)
+        self.assertIn(f"This session expects notedrop >= {__version__}.", joined.stdout)
 
         top_help = self.run_cli("--help").stdout
         self.assertIn("Exit codes:", top_help)

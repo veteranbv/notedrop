@@ -655,8 +655,11 @@ class Store:
                     time.sleep(settle_window)
                 after_settle = self.messages_fingerprint(session)
                 if after_settle != fingerprint:
-                    fingerprint = after_settle
-                    continue
+                    if attempt < 2:
+                        fingerprint = after_settle
+                        continue
+                    # Keep fingerprint at the last scanned state so the outer loop rescans.
+                    break
                 result = self.inbox(
                     session,
                     reader,

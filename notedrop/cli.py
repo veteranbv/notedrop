@@ -691,10 +691,11 @@ def run(args):
     if args.command == "new":
         created = store.new(args.slug, args.goal)
         print(created)
-        launcher = shlex.join(_launcher_command())
+        hint_cmd = shlex.join(
+            [*_launcher_command(), "--home", str(store.home), "--as", "<peer>", "join", created]
+        )
         print(
-            f"Next: run `{launcher} --as <peer> join {created}` "
-            "to generate a copy-paste prompt for another agent.",
+            f"Next: run `{hint_cmd}` to generate a copy-paste prompt for another agent.",
             file=sys.stderr,
         )
         return 0
