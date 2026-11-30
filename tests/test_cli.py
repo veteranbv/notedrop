@@ -431,28 +431,35 @@ class CLITest(unittest.TestCase):
         self.assertFalse(bad_doc["ok"])
 
     def test_wait_handles_sigterm_cleanly(self):
+        ready = self.root / "wait-ready"
+        harness = (
+            "import pathlib, sys, time, notedrop.cli, notedrop.store; "
+            "ready = pathlib.Path(sys.argv[1]); "
+            "real_sleep = time.sleep; "
+            "notedrop.store.time.sleep = lambda s: (ready.write_text('1'), real_sleep(s))[1]; "
+            "raise SystemExit(notedrop.cli.main("
+            "['--as', 'bob', 'wait', '--timeout', '0', '--interval', '0.05']))"
+        )
         proc = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "notedrop",
-                "--as",
-                "bob",
-                "wait",
-                "--timeout",
-                "0",
-                "--interval",
-                "0.05",
-            ],
+            [sys.executable, "-c", harness, str(ready)],
             env=self.env,
             cwd=REPO,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
         )
-        time.sleep(0.15)
-        proc.send_signal(signal.SIGTERM)
-        stdout, stderr = proc.communicate(timeout=5)
+        try:
+            deadline = time.monotonic() + 10.0
+            while not ready.exists():
+                self.assertIsNone(proc.poll(), "wait process exited before reaching wait loop")
+                self.assertLess(time.monotonic(), deadline, "wait process did not become ready")
+                time.sleep(0.01)
+            proc.send_signal(signal.SIGTERM)
+            stdout, stderr = proc.communicate(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
         self.assertEqual(proc.returncode, 143)
         self.assertEqual(stdout, "")
         self.assertEqual(stderr, "")
@@ -467,8 +474,9 @@ class CLITest(unittest.TestCase):
         self.assertIn("not a regular file", result.stderr)
 
     def test_tail_follow_reports_new_scan_warnings(self):
+        self.run_cli("--as", "alice", "send", "bob", "Initial marker")
         proc = subprocess.Popen(
-            [sys.executable, "-m", "notedrop", "tail", "-f", "--interval", "0.05"],
+            [sys.executable, "-m", "notedrop", "tail", "-f", "--summary", "--interval", "0.05"],
             env=self.env,
             cwd=REPO,
             stdout=subprocess.PIPE,
@@ -476,18 +484,20 @@ class CLITest(unittest.TestCase):
             text=True,
         )
         try:
-            time.sleep(0.15)
+            # Reading the flushed initial line guarantees main() installed SIGTERM and started.
+            first_line = proc.stdout.readline()
+            self.assertIn("Initial marker", first_line)
             bad = self.root / "mail" / "sessions" / self.session / "messages" / "late-bad.json"
             bad.write_text("{", encoding="utf-8")
-            time.sleep(0.2)
+            warning_line = proc.stderr.readline()
             proc.send_signal(signal.SIGTERM)
-            _, stderr = proc.communicate(timeout=5)
+            _, rest_stderr = proc.communicate(timeout=5)
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
         self.assertEqual(proc.returncode, 143)
-        self.assertIn("late-bad.json", stderr)
+        self.assertIn("late-bad.json", warning_line + rest_stderr)
 
     def test_tree_renders_deep_reply_chain_without_recursion_error(self):
         from contextlib import redirect_stdout

@@ -5,6 +5,7 @@ import os
 import re
 import secrets
 import stat
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -62,14 +63,31 @@ def message_refs(message) -> list[str]:
     return list(message.get("refs", ()))
 
 
+_UUID7_LOCK = threading.Lock()
+_UUID7_LAST_TS = -1
+_UUID7_LAST_SEQ = 0
+
+
 def uuid7_hex(ts_ms: int | None = None) -> str:
-    """Generate a 32-char lowercase hex RFC 9562 UUIDv7."""
+    """Generate a 32-char lowercase hex RFC 9562 UUIDv7 with per-ms monotonic ordering."""
+    global _UUID7_LAST_TS, _UUID7_LAST_SEQ
     if ts_ms is None:
         ts_ms = time.time_ns() // 1_000_000
-    rand = secrets.token_bytes(10)
+    with _UUID7_LOCK:
+        if ts_ms > _UUID7_LAST_TS:
+            _UUID7_LAST_TS = ts_ms
+            # Leave at least 2048 strictly monotonic slots within the same millisecond.
+            _UUID7_LAST_SEQ = secrets.randbelow(2048)
+            seq = _UUID7_LAST_SEQ
+        elif ts_ms == _UUID7_LAST_TS and _UUID7_LAST_SEQ < 0xFFF:
+            _UUID7_LAST_SEQ += 1
+            seq = _UUID7_LAST_SEQ
+        else:
+            seq = secrets.randbelow(4096)
+    rand_b = secrets.token_bytes(8)
     ts_part = (ts_ms & ((1 << 48) - 1)) << 80
-    ver_rand_a = (((0x70 | (rand[0] & 0x0F)) << 8) | rand[1]) << 64
-    var_rand_b = ((0x80 | (rand[2] & 0x3F)) << 56) | int.from_bytes(rand[3:10], "big")
+    ver_rand_a = (0x7000 | (seq & 0x0FFF)) << 64
+    var_rand_b = ((0x80 | (rand_b[0] & 0x3F)) << 56) | int.from_bytes(rand_b[1:8], "big")
     return f"{ts_part | ver_rand_a | var_rand_b:032x}"
 
 

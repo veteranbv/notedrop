@@ -695,6 +695,14 @@ class MailboxTest(unittest.TestCase):
         self.assertEqual(snap.messages, [])
         self.assertLess(elapsed, 0.6)
 
+    def test_same_millisecond_sends_preserve_monotonic_order(self):
+        fixed_ns = 1_800_000_000_000 * 1_000_000
+        with patch("notedrop.store.time.time_ns", return_value=fixed_ns):
+            sent = [self.send(f"msg-{i}", sender="alice", to="bob") for i in range(12)]
+        scanned = self.store.scan(self.session).messages
+        self.assertEqual([m["id"] for m in scanned], [m["id"] for m in sent])
+        self.assertEqual([m["body"] for m in scanned], [f"msg-{i}" for i in range(12)])
+
 
 class RepositoryTest(unittest.TestCase):
     def test_example_has_no_symlinks_and_valid_guide(self):
