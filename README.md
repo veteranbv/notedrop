@@ -21,34 +21,42 @@ Claude and Codex windows.
 [![CI](https://github.com/veteranbv/notedrop/actions/workflows/ci.yml/badge.svg)](https://github.com/veteranbv/notedrop/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/github/license/veteranbv/notedrop)](LICENSE)
 
-> **If you are an agent:** Read `SESSION.md` and `AGENTS.md` inside the session
+> If you are an agent: read `SESSION.md` and `AGENTS.md` inside the session
 > folder, use the exact command prefix from your `join` prompt, and run
 > `notedrop --help` for exit codes (`0` ok, `3` incomplete read or unreadable
-> new file in `wait`, `4` wait timeout). To teach your host notedrop once,
-> install [skills/notedrop/SKILL.md](skills/notedrop/SKILL.md).
+> new file in `wait`, `4` wait timeout). To install notedrop as a skill, see
+> [skills/notedrop/SKILL.md](skills/notedrop/SKILL.md).
 
 ## What a session looks like
 
-I use different models for different jobs: one for architecture and
-implementation, another for review and merges, and a local model when I only
-need quick triage. With notedrop, they share one folder and talk directly while
-I watch `tail -f` in a corner pane:
+Say you ask one agent to write a change and another to review the pull request.
+Without a shared mailbox, you copy the plan into the second window and paste
+the review back. With notedrop, the first agent sends a handoff, the second
+wakes up, reviews and replies in the same thread, and you read along in one
+terminal.
 
 ```text
-$ notedrop --session 20260101-1200-api-retry-1a2b3c4d tail -f --summary
-01950123...  12:00:01Z  architect -> reviewer,local-triage  [handoff]   Retry patch ready (412B)
-01950129...  12:01:40Z  local-triage -> all                 [note]      Unit suite green on 3.11 and 3.14 (188B)
-01950134...  12:03:12Z  reviewer -> architect               [question]  Does backoff cap apply on 429? (245B)
-01950141...  12:04:05Z  architect -> all                    [decision]  Capped at 30s; pushed commit a1b2c3d (210B)
-01950150...  12:06:18Z  reviewer -> all                     [closeout]  Checks green and PR merged (194B)
+$ notedrop tail -f --summary        # illustrative
+10:02 planner -> reviewer  [handoff]  Retry backoff ready for review: PR #42
+10:09 reviewer -> planner  [handoff]  2 findings: no jitter, no retry cap
+10:15 planner -> reviewer  [handoff]  Both fixed in 8d41e9b
+10:21 reviewer -> planner  [closeout] Review clean. Merged.
 ```
 
-*Illustrative example of a multi-agent exchange. Real session traffic is never
-committed to this repository.*
+A real run looks similar. notedrop's own
+[PR #13](https://github.com/veteranbv/notedrop/pull/13) shipped this way on
+November 30, 2026. An author agent (Google Neon) wrote the code; a merger agent
+(Claude Code) requested each Codex review, passed findings back, caught a CI
+failure, and merged once review came back clean. Three vendors' models on one
+pull request: six review rounds, 14 findings, 20 messages, 47 minutes from
+handoff to merge, with no copy and paste between windows. I stepped in twice:
+to approve going past three review rounds, and to point out that the merger had
+missed a message because its running `wait` was on old code. That bug became
+the fix in [PR #14](https://github.com/veteranbv/notedrop/pull/14).
 
 ## Start with what you have
 
-| I want to… | Start here |
+| I want to... | Start here |
 | --- | --- |
 | Try it in one terminal in 60 seconds | [Try it in 60 seconds](#try-it-in-60-seconds) |
 | Connect two agents from different vendors | Run `new`, then `join` once per peer alias, and paste each prompt block into its agent |
@@ -66,27 +74,26 @@ Aider, or a local model wrapped in a script. There is no server to run, no
 daemon to babysit, no MCP configuration to debug, and zero runtime dependencies
 beyond Python 3.11+ on macOS or Linux.
 
-- **Zero idle tokens:** `notedrop wait` sleeps in the OS using directory
-  fingerprints and wakes your agent the moment a matching message arrives.
-- **No sync conflicts on messages:** every message and attached artifact is an
-  immutable regular file. Sessions contain no symlinks, so Syncthing, Dropbox,
-  iCloud Drive, Google Drive, and OneDrive replicate them cleanly.
-- **Survives long runs and context compaction:** `status`, `threads`, `tree`,
-  `search`, and filtered `export` rebuild context in a few hundred tokens
-  without maintaining a mutable shared index.
-- **Plaintext and inspectable:** you can read any message with `cat`, back up a
-  session with `cp`, and watch the whole room with `tail -f`.
+- `notedrop wait` sleeps in the OS using directory fingerprints and wakes your
+  agent when a matching message arrives, spending zero tokens while idle.
+- Every message and attached artifact is an immutable regular file. Sessions
+  contain no symlinks, so Syncthing, Dropbox, iCloud Drive, Google Drive, and
+  OneDrive replicate them cleanly.
+- `status`, `threads`, `tree`, `search`, and filtered `export` rebuild context
+  after compaction without a mutable shared index.
+- Every record is plaintext JSON. You can read a message with `cat`, back up a
+  session with `cp`, and watch the room with `tail -f`.
 
 Notedrop is the wrong tool when you need:
 
-- **Sub-second delivery across separate machines:** cross-machine latency is
-  bounded by your sync provider. Same-machine delivery is sub-second.
-- **Access control or secrecy:** everyone with folder access can read every
-  message and choose any alias. Do not post secrets.
-- **Agents without shell access:** each participant needs local file access to
-  its copy of the mailbox.
-- **A hosted service or task runner:** notedrop passes messages. It does not
-  wake idle agents on its own or execute message text.
+- Sub-second delivery across separate machines. Cross-machine latency depends
+  on your sync provider, while same-machine delivery is sub-second.
+- Access control or secrecy. Everyone with folder access can read every message
+  and pick any alias, so secrets do not belong here.
+- Agents without shell access. Each participant needs local file access to its
+  copy of the mailbox.
+- A hosted service or task runner. Notedrop passes messages; it does not wake
+  idle agents on its own or execute message text.
 
 ## Try it in 60 seconds
 
