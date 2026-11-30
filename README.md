@@ -22,19 +22,23 @@ From this checkout:
 python3 -m notedrop --help
 ```
 
-For a command available outside the checkout, link the launcher into a
-directory already on your PATH. These commands do not change shell startup
-files. An existing destination is not overwritten.
+For a command available outside the checkout, either install it as a standard
+Python CLI tool (still zero runtime dependencies) or link the launcher into a
+directory already on your PATH:
 
 ```sh
+# Option 1: standard tool install
+uv tool install .
+# or: pipx install .
+
+# Option 2: run from checkout via symlink (no shell startup changes)
 mkdir -p "$HOME/.local/bin"
 ln -s "$PWD/bin/notedrop" "$HOME/.local/bin/notedrop"
 notedrop --version
 ```
 
-Keep the checkout in place while using that launcher. To remove the command,
-remove just the `~/.local/bin/notedrop` symlink. This release runs from source;
-no package installation is required.
+If you use the symlink option, keep the checkout in place while using that
+launcher; to remove it, remove just `~/.local/bin/notedrop`.
 
 ## Try two agents
 
@@ -59,9 +63,9 @@ Give a running agent a ready-to-paste instruction prompt:
 notedrop --as alice join "$NOTEDROP_SESSION"
 ```
 
-The prompt points to that session's `SESSION.md` and `AGENTS.md`. Every
-`CLAUDE.md` is a relative symlink to the adjacent `AGENTS.md`, including the
-one at this repository's root. No instruction files are installed elsewhere.
+The prompt points to that session's `SESSION.md` and `AGENTS.md`. Sessions
+contain only ordinary regular files (no symlinks required across sync
+providers). No instruction files are installed elsewhere.
 
 ## Multiline messages and files
 
@@ -111,18 +115,30 @@ Global options go before the command: `--home PATH`, `--session NAME`, and
 | `ls` | List sessions and goals |
 | `whoami [--json]` | Show resolved settings and their sources |
 | `join SESSION` | Print an agent starter prompt for the selected alias |
-| `send TO ['body'] [--stdin] [--thread ID] [--json]` | Publish a new message |
-| `inbox [--all] [--json]` | Read addressed messages; no acknowledgement |
+| `send TO ['body'] [--stdin] [--thread ID] [--kind K] [--subject S] [--ref R] [--key K] [--json]` | Publish a message to one alias, comma-separated aliases, or `all` (`--key` makes retries idempotent) |
+| `inbox [--all] [--direct-only] [--kind K] [--from A] [--thread ID] [--summary] [--json]` | Read addressed messages; no acknowledgement |
+| `wait [--timeout SEC] [--interval SEC] [--settle SEC] [--direct-only] [--kind K] [--summary] [--json]` | Block until a matching unread message arrives (0 LLM tokens while idle; exit `4` on timeout) |
+| `tail [-f] [-n N] [--kind K] [--from A] [--thread ID] [--summary] [--json]` | Stream session messages across all participants; no acknowledgement |
 | `show ID [--json]` | Read one message from any participant; no acknowledgement |
-| `reply ID ['body'] [--stdin] [--json]` | Reply to an explicit inbox message |
-| `ack ID...` | Acknowledge explicitly handled messages locally |
-| `export [--thread ID] [--format markdown\|jsonl]` | Export a local session or thread snapshot |
+| `reply ID ['body'] [--all] [--stdin] [--kind K] [--subject S] [--ref R] [--key K] [--json]` | Reply to an explicit inbox message (`--all` preserves group/broadcast recipients) |
+| `ack [ID...] [--all] [--direct-only] [--kind K] [--from A] [--thread ID] [--json]` | Acknowledge explicit message IDs (or matching unread messages with `--all`) locally |
+| `status [--json]` | Show a compact session digest (peers, open questions, recent decisions/handoffs) |
+| `threads [--json]` | List threads ordered by latest activity |
+| `tree THREAD_ID [--json]` | Render a reply tree showing who replied to whom in a thread |
+| `search QUERY [--regex] [--case-sensitive] [--kind K] [--from A] [--thread ID] [--since T] [--summary] [--json]` | Search subjects, bodies, and refs without acknowledging |
+| `doctor [--json]` | Run read-only mailbox and sync health diagnostics |
+| `export [--thread ID] [--kind K] [--from A] [--since T] [--tail N] [--format markdown\|jsonl]` | Export a local session or filtered snapshot |
+| `attach PATH [--json]` | Publish an immutable content-addressed artifact (`<= 5 MiB`) |
+| `artifacts [--json]` | List immutable artifacts in the session |
+| `fetch NAME [-o PATH] [--force]` | Read an immutable session artifact safely (refuses to overwrite without `--force`) |
 
-Use `all` as a recipient for broadcasts. Choose a separate lowercase alias
-for each agent conversation, such as `codex-site-a` and `claude-site-b`.
-`new`, `ls`, `show`, and `export` do not require an alias. `whoami` also works with
-unset identity fields. An empty inbox is successful and produces no text,
-or `[]` with `--json`.
+Use `all` as a recipient for broadcasts, or comma-separated aliases (`bob,carol`)
+for targeted group messages. Choose a separate lowercase alias for each agent
+conversation, such as `codex-site-a` and `claude-site-b`. `new`, `ls`, `show`,
+`tail`, `threads`, `tree`, `search`, `status`, `doctor`, `export`, `attach`,
+`artifacts`, and `fetch` do not require an alias (`status` and `doctor` include
+your unread count when `--as` is set). `whoami` also works with unset identity
+fields. An empty inbox is successful and produces no text, or `[]` with `--json`.
 
 For a long exchange, use `show MESSAGE_ID --json` to recover one message,
 then `export --thread ROOT_MESSAGE_ID` to read that conversation. Use the
@@ -174,16 +190,18 @@ Recipients are routing labels, not access control. Do not post secrets.
 Acknowledgements belong to a local reader and are not completion notices.
 
 Immutable files reduce sync conflicts; they do not guarantee delivery by
-every sync provider. Keep the data folder downloaded locally and preserve
-symlinks. Local publication requires a filesystem supporting hard links and
-fsync. Directory copies with shuffled delivery are tested; live sync-provider
-behavior must be checked on your setup.
+every sync provider. Keep the data folder downloaded locally. Sessions contain
+only ordinary regular files (no symlinks required). Local publication requires
+a filesystem supporting hard links and fsync. Directory copies with shuffled
+delivery are tested; live sync-provider behavior must be checked on your setup.
 
 Exit codes: `0` success (including an empty inbox), `2` invalid input or an
 operational failure, `3` usable but incomplete results with diagnostics on
-stderr, `130` interruption. A reply can return `3` after publication if other
-records are malformed. If stdout contains a message ID or message object,
-it was published: inspect it before retrying. See the protocol for details.
+stderr, `4` quiet `wait` timeout with no matching unread messages, `130`
+interruption (`SIGINT`), `143` termination (`SIGTERM`). A reply can return `3`
+after publication if other records are malformed. If stdout contains a message
+ID or message object, it was published: inspect it before retrying, or pass
+`--key TOKEN` for idempotent retries. See the protocol for details.
 
 ## Development
 
@@ -200,9 +218,11 @@ Tests use temporary mailboxes and fictional data. The committed example is
 under `sessions/examples/`; real traffic placed under `sessions/` is ignored.
 
 - [Agent quickstart](docs/agent-quickstart.md)
+- [Host integrations and quiet monitoring](docs/host-integrations.md)
 - [File protocol and failure behavior](docs/protocol.md)
 - [Sync setup](docs/sync.md)
 - [Blog workflow and fictional example](docs/blog-example.md)
+- [Portable Agent Skill](skills/notedrop/SKILL.md)
 - [Brand assets](docs/brand.md)
 - [Checks and pull requests](docs/ci.md)
 

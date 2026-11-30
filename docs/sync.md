@@ -25,15 +25,15 @@ if your agent does not keep a shell environment between commands.
 
 ## What must survive copying
 
-Messages and metadata are ordinary regular files. Preserve each session's
-relative `CLAUDE.md -> AGENTS.md` symlink. Both ends must receive AGENTS.md.
-The code checkout has the same relative symlink. A sync tool that turns these
-into text files or follows them during copying does not preserve this layout.
+Sessions contain **only ordinary regular files** (messages, metadata,
+instructions, and optional immutable artifacts). No symlinks are required, so
+Syncthing, Dropbox, iCloud Drive, Google Drive, and OneDrive can all replicate
+a mailbox cleanly.
 
 Local publication uses a temporary hard link, removed before the CLI returns.
 The provider does not need to preserve that temporary link relationship;
-it must replicate complete regular message files. The chosen local filesystem
-must support hard links and fsync. Notedrop fails clearly if it does not.
+it must replicate complete regular files. The chosen local filesystem must
+support hard links and fsync. Notedrop fails clearly if it does not.
 
 Do not edit published messages or move active session folders. Keep the
 shared tree separate from your source repository and from local receipts.

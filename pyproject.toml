@@ -1,8 +1,13 @@
-# Project metadata. Run bin/notedrop directly; no build backend is required.
+# Project metadata. Supports both direct checkout execution (bin/notedrop)
+# and standard installation (uv tool install / pipx install / pip install).
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "notedrop"
 version = "0.1.0"
-description = "A shared-folder mailbox for agents"
+description = "A shared-folder mailbox for multi-vendor agents"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -10,6 +15,9 @@ dependencies = []
 
 [project.scripts]
 notedrop = "notedrop.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["notedrop*"]
 
 [tool.ruff]
 target-version = "py311"

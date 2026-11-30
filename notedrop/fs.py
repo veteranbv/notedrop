@@ -1,5 +1,6 @@
 """Small POSIX file operations shared by the mailbox and local receipts."""
 
+import errno
 import json
 import os
 import secrets
@@ -83,6 +84,43 @@ def json_bytes(value) -> bytes:
     return (json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode(
         "utf-8"
     )
+
+
+def dir_fingerprint(fd: int, suffix: str = ".json") -> frozenset[tuple[str, int, int, int]]:
+    """Return a cheap, non-following snapshot of regular/visible entries in fd."""
+    entries = []
+    for name in os.listdir(fd):
+        if name.startswith(".") or (suffix and not name.endswith(suffix)):
+            continue
+        try:
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        entries.append((name, info.st_ino, info.st_size, info.st_mtime_ns))
+    return frozenset(entries)
+
+
+def write_output_file(path: Path, data: bytes, *, force: bool = False) -> None:
+    """Write bytes to path without following symlinks; refuse overwrite unless force=True."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    if not force:
+        flags |= os.O_EXCL
+    try:
+        handle = os.open(path, flags, 0o600)
+    except FileExistsError:
+        raise Error(f"Output file already exists (pass --force to overwrite): {path}") from None
+    except OSError as exc:
+        if exc.errno == errno.ENXIO:
+            raise Error(f"Output destination is not a regular file: {path}") from None
+        raise
+    with os.fdopen(handle, "wb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise Error(f"Output destination is not a regular file: {path}")
+        if force:
+            os.ftruncate(stream.fileno(), 0)
+        stream.write(data)
+        stream.flush()
 
 
 def publish(fd: int, name: str, content: bytes) -> None:

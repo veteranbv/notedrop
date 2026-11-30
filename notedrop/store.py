@@ -1,24 +1,94 @@
-"""Immutable messages, session metadata, and local acknowledgement markers."""
+"""Immutable messages, session metadata, artifacts, and local acknowledgement markers."""
 
 import hashlib
 import os
 import re
 import secrets
+import stat
+import threading
 import time
-import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from .fs import Error, directory, json_bytes, publish, read_bytes, read_json
+from .fs import (
+    Error,
+    component,
+    dir_fingerprint,
+    directory,
+    json_bytes,
+    publish,
+    read_bytes,
+    read_json,
+)
 from .instructions import AGENT_GUIDE
 
 BODY_LIMIT = 64 * 1024
+SUBJECT_LIMIT = 200
+REF_LIMIT_COUNT = 32
+REF_LIMIT_BYTES = 512
+RECIPIENT_LIMIT = 64
+ARTIFACT_LIMIT = 5 * 1024 * 1024
+KEY_LIMIT = 128
+
 SLUG = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?\Z")
 ALIAS = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
 SESSION = re.compile(r"\d{8}-\d{4}-[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?-[0-9a-f]{8}\Z")
 ID = re.compile(r"[0-9a-f]{32}\Z")
-FIELDS = {"v", "id", "session", "ts", "from", "to", "thread", "in_reply_to", "body"}
+ARTIFACT_NAME = re.compile(r"[0-9a-f]{16}-[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+
+KINDS = ("note", "question", "handoff", "decision", "blocker", "closeout")
+KIND_SET = frozenset(KINDS)
+OPEN_KINDS = frozenset({"question", "blocker"})
+HIGHLIGHT_KINDS = frozenset({"decision", "handoff", "closeout"})
+
+FIELDS_V1 = {"v", "id", "session", "ts", "from", "to", "thread", "in_reply_to", "body"}
+FIELDS_V2 = FIELDS_V1 | {"kind", "subject", "refs"}
+
+
+def message_recipients(message) -> list[str]:
+    to = message["to"]
+    return [to] if isinstance(to, str) else list(to)
+
+
+def message_kind(message) -> str:
+    return message.get("kind", "note")
+
+
+def message_subject(message) -> str | None:
+    return message.get("subject")
+
+
+def message_refs(message) -> list[str]:
+    return list(message.get("refs", ()))
+
+
+_UUID7_LOCK = threading.Lock()
+_UUID7_LAST_TS = -1
+_UUID7_LAST_SEQ = 0
+
+
+def uuid7_hex(ts_ms: int | None = None) -> str:
+    """Generate a 32-char lowercase hex RFC 9562 UUIDv7 with per-ms monotonic ordering."""
+    global _UUID7_LAST_TS, _UUID7_LAST_SEQ
+    if ts_ms is None:
+        ts_ms = time.time_ns() // 1_000_000
+    with _UUID7_LOCK:
+        if ts_ms > _UUID7_LAST_TS:
+            _UUID7_LAST_TS = ts_ms
+            # Leave at least 2048 strictly monotonic slots within the same millisecond.
+            _UUID7_LAST_SEQ = secrets.randbelow(2048)
+            seq = _UUID7_LAST_SEQ
+        elif ts_ms == _UUID7_LAST_TS and _UUID7_LAST_SEQ < 0xFFF:
+            _UUID7_LAST_SEQ += 1
+            seq = _UUID7_LAST_SEQ
+        else:
+            seq = secrets.randbelow(4096)
+    rand_b = secrets.token_bytes(8)
+    ts_part = (ts_ms & ((1 << 48) - 1)) << 80
+    ver_rand_a = (0x7000 | (seq & 0x0FFF)) << 64
+    var_rand_b = ((0x80 | (rand_b[0] & 0x3F)) << 56) | int.from_bytes(rand_b[1:8], "big")
+    return f"{ts_part | ver_rand_a | var_rand_b:032x}"
 
 
 def checked(value, pattern, label):
@@ -34,6 +104,73 @@ def alias(value, recipient=False):
     return value
 
 
+def recipients(value):
+    """Validate and normalize a recipient list (or comma-separated string)."""
+    if isinstance(value, str):
+        items = [part.strip() for part in value.split(",")]
+    elif isinstance(value, (list, tuple)):
+        items = list(value)
+    else:
+        raise Error("Recipients must be a non-empty list of aliases")
+    if not items or len(items) > RECIPIENT_LIMIT:
+        raise Error(f"Recipients must contain 1 to {RECIPIENT_LIMIT} aliases")
+    result = []
+    seen = set()
+    for item in items:
+        validated = alias(item, recipient=True)
+        if validated not in seen:
+            seen.add(validated)
+            result.append(validated)
+    if "all" in seen and len(result) > 1:
+        raise Error("'all' cannot be combined with specific recipients")
+    return result
+
+
+def kind_value(value):
+    if not isinstance(value, str) or value not in KIND_SET:
+        raise Error(f"Invalid message kind {value!r}; expected one of: {', '.join(KINDS)}")
+    return value
+
+
+def subject_text(value):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise Error("Subject must be text or null")
+    if "\n" in value or "\r" in value:
+        raise Error("Subject must be a single line")
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeError as exc:
+        raise Error("Subject must be valid UTF-8 text") from exc
+    if not value.strip() or size > SUBJECT_LIMIT:
+        raise Error(f"Subject must be nonblank and at most {SUBJECT_LIMIT} UTF-8 bytes")
+    return value
+
+
+def refs_list(value):
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise Error("Refs must be a list of strings")
+    if len(value) > REF_LIMIT_COUNT:
+        raise Error(f"At most {REF_LIMIT_COUNT} refs are allowed per message")
+    result = []
+    for item in value:
+        if not isinstance(item, str):
+            raise Error("Each ref must be text")
+        if "\n" in item or "\r" in item:
+            raise Error("Each ref must be a single line")
+        try:
+            size = len(item.encode("utf-8"))
+        except UnicodeError as exc:
+            raise Error("Each ref must be valid UTF-8 text") from exc
+        if not item.strip() or size > REF_LIMIT_BYTES:
+            raise Error(f"Each ref must be nonblank and at most {REF_LIMIT_BYTES} UTF-8 bytes")
+        result.append(item)
+    return result
+
+
 def body_text(body):
     if not isinstance(body, str):
         raise Error("Message body must be text")
@@ -46,23 +183,67 @@ def body_text(body):
     return body
 
 
+def idempotency_key(value):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise Error("Idempotency key must be text")
+    if "\n" in value or "\r" in value or "\x00" in value:
+        raise Error("Idempotency key must be a single line without null bytes")
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeError as exc:
+        raise Error("Idempotency key must be valid UTF-8 text") from exc
+    if not value.strip() or size > KEY_LIMIT:
+        raise Error(f"Idempotency key must be nonblank and at most {KEY_LIMIT} UTF-8 bytes")
+    return value
+
+
+def deterministic_key_id(session: str, sender: str, key: str) -> str:
+    payload = f"notedrop:v2:key\x00{session}\x00{sender}\x00{key}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:32]
+
+
 def validate_message(message, session):
-    if not isinstance(message, dict) or set(message) != FIELDS:
-        raise Error("Message fields do not match schema v1")
-    if type(message["v"]) is not int or message["v"] != 1:
+    if not isinstance(message, dict) or "v" not in message:
+        raise Error("Message fields do not match schema v1 or v2")
+    version = message["v"]
+    if type(version) is not int or version not in (1, 2):
         raise Error("Unsupported message schema version")
+    expected_fields = FIELDS_V1 if version == 1 else FIELDS_V2
+    if set(message) != expected_fields:
+        raise Error(f"Message fields do not match schema v{version}")
     checked(message["id"], ID, "message ID")
     if message["session"] != session:
         raise Error("Message belongs to another session")
     if type(message["ts"]) is not int or not 0 <= message["ts"] <= 253402300799999:
         raise Error("Timestamp must be Unix milliseconds in the years 1970-9999")
     alias(message["from"])
-    alias(message["to"], recipient=True)
+    if version == 1:
+        alias(message["to"], recipient=True)
+    else:
+        if not isinstance(message["to"], list):
+            raise Error("Message 'to' field must be a list of aliases")
+        normalized_to = recipients(message["to"])
+        if len(normalized_to) != len(message["to"]):
+            raise Error("Message 'to' field must not contain duplicate aliases")
+        kind_value(message["kind"])
+        subject_text(message["subject"])
+        if not isinstance(message["refs"], list):
+            raise Error("Message 'refs' field must be a list")
+        refs_list(message["refs"])
     checked(message["thread"], ID, "thread ID")
     if message["in_reply_to"] is not None:
         checked(message["in_reply_to"], ID, "parent message ID")
     body_text(message["body"])
     return message
+
+
+def _sanitize_artifact_basename(name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", name.strip()).lstrip("._-")
+    if not cleaned:
+        cleaned = "artifact"
+    return cleaned[:64]
 
 
 @dataclass
@@ -111,7 +292,6 @@ class Store:
             os.mkdir("messages", 0o700, dir_fd=fd)
             publish(fd, "SESSION.md", summary.encode("utf-8"))
             publish(fd, "AGENTS.md", AGENT_GUIDE.encode("utf-8"))
-            os.symlink("AGENTS.md", "CLAUDE.md", dir_fd=fd)
             # Metadata is published last. Sync may still deliver these out of order.
             publish(fd, "session.json", json_bytes(record))
         return name
@@ -180,51 +360,167 @@ class Store:
         )
         return result
 
-    def send(self, session, sender, recipient, body, thread=None, parent=None):
+    def messages_fingerprint(self, session):
+        with directory(self.home, "sessions", session, "messages") as fd:
+            return dir_fingerprint(fd, ".json")
+
+    def send(
+        self,
+        session,
+        sender,
+        recipient,
+        body,
+        thread=None,
+        parent=None,
+        kind="note",
+        subject=None,
+        refs=None,
+        key=None,
+    ):
         self.metadata(session)
         alias(sender)
-        alias(recipient, recipient=True)
+        to_list = recipients(recipient)
         body_text(body)
+        validated_kind = kind_value(kind)
+        validated_subject = subject_text(subject)
+        validated_refs = refs_list(refs)
+        validated_key = idempotency_key(key)
         if thread is not None:
             checked(thread, ID, "thread ID")
         if parent is not None:
             checked(parent, ID, "parent message ID")
             if thread is None:
                 raise Error("A reply must specify its thread")
+
+        def _same_keyed_payload(existing, candidate):
+            return (
+                existing["from"] == candidate["from"]
+                and message_recipients(existing) == candidate["to"]
+                and existing["thread"] == candidate["thread"]
+                and existing["in_reply_to"] == candidate["in_reply_to"]
+                and message_kind(existing) == candidate["kind"]
+                and message_subject(existing) == candidate["subject"]
+                and message_refs(existing) == candidate["refs"]
+                and existing["body"] == candidate["body"]
+            )
+
+        if validated_key is not None:
+            keyed_id = deterministic_key_id(session, sender, validated_key)
+            candidate_check = {
+                "from": sender,
+                "to": to_list,
+                "thread": thread or keyed_id,
+                "in_reply_to": parent,
+                "kind": validated_kind,
+                "subject": validated_subject,
+                "refs": validated_refs,
+                "body": body,
+            }
+            existing_snap = self.scan(session)
+            if any(
+                f"Conflicting contents for message {keyed_id};" in w for w in existing_snap.warnings
+            ):
+                raise Error(
+                    f"Idempotency key {validated_key!r} refers to conflicted message {keyed_id}"
+                )
+            existing = next((m for m in existing_snap.messages if m["id"] == keyed_id), None)
+            if existing is not None:
+                if _same_keyed_payload(existing, candidate_check):
+                    return existing
+                raise Error(
+                    f"Idempotency key {validated_key!r} already used for a different message "
+                    f"({keyed_id})"
+                )
+
         with directory(self.home, "sessions", session, "messages") as fd:
-            for _ in range(10):
-                message_id = uuid.uuid4().hex
+            attempts = 1 if validated_key is not None else 10
+            for _ in range(attempts):
+                ts_ms = time.time_ns() // 1_000_000
+                message_id = (
+                    deterministic_key_id(session, sender, validated_key)
+                    if validated_key is not None
+                    else uuid7_hex(ts_ms)
+                )
                 message = {
-                    "v": 1,
+                    "v": 2,
                     "id": message_id,
                     "session": session,
-                    "ts": time.time_ns() // 1_000_000,
+                    "ts": ts_ms,
                     "from": sender,
-                    "to": recipient,
+                    "to": to_list,
                     "thread": thread or message_id,
                     "in_reply_to": parent,
+                    "kind": validated_kind,
+                    "subject": validated_subject,
+                    "refs": validated_refs,
                     "body": body,
                 }
                 try:
                     publish(fd, f"{message_id}.json", json_bytes(message))
                     return message
                 except FileExistsError:
-                    continue
+                    if validated_key is None:
+                        continue
+                    existing = validate_message(read_json(fd, f"{message_id}.json"), session)
+                    if _same_keyed_payload(existing, message):
+                        return existing
+                    raise Error(
+                        f"Idempotency key {validated_key!r} already used for a different message "
+                        f"({message_id})"
+                    ) from None
         raise Error("Could not allocate a message ID without overwriting a file; retry")
 
     @staticmethod
-    def addressed(message, reader):
-        return message["to"] == reader or (message["to"] == "all" and message["from"] != reader)
+    def addressed(message, reader, direct_only=False):
+        to_list = message_recipients(message)
+        if reader in to_list:
+            return True
+        if not direct_only and "all" in to_list and message["from"] != reader:
+            return True
+        return False
+
+    @staticmethod
+    def filter_messages(
+        messages, *, kinds=None, sender=None, thread=None, since_ms=None, tail=None
+    ):
+        result = messages
+        if kinds is not None:
+            allowed = {kind_value(k) for k in kinds}
+            result = [m for m in result if message_kind(m) in allowed]
+        if sender is not None:
+            alias(sender)
+            result = [m for m in result if m["from"] == sender]
+        if thread is not None:
+            checked(thread, ID, "thread ID")
+            result = [m for m in result if m["thread"] == thread]
+        if since_ms is not None:
+            result = [m for m in result if m["ts"] >= since_ms]
+        if tail is not None:
+            if tail < 0:
+                raise Error("Tail count must be non-negative")
+            result = result[-tail:] if tail > 0 else []
+        return result
 
     def _receipt_parts(self, session, reader):
         self.session_path(session)
         alias(reader)
         return self.root_id, session, reader
 
-    def inbox(self, session, reader, all_messages=False):
+    def inbox(
+        self,
+        session,
+        reader,
+        all_messages=False,
+        *,
+        direct_only=False,
+        kinds=None,
+        sender=None,
+        thread=None,
+    ):
         parts = self._receipt_parts(session, reader)
         result = self.scan(session)
-        addressed = [m for m in result.messages if self.addressed(m, reader)]
+        addressed = [m for m in result.messages if self.addressed(m, reader, direct_only)]
+        addressed = self.filter_messages(addressed, kinds=kinds, sender=sender, thread=thread)
         if all_messages:
             result.messages = addressed
             return result
@@ -244,6 +540,111 @@ class Store:
             pass
         result.messages = [m for m in addressed if m["id"] not in seen]
         return result
+
+    def wait(
+        self,
+        session,
+        reader,
+        *,
+        timeout=0.0,
+        interval=1.0,
+        settle=0.5,
+        direct_only=False,
+        kinds=None,
+        sender=None,
+        thread=None,
+    ):
+        """Block until a matching unread message arrives, or until timeout expires."""
+        if timeout < 0:
+            raise Error("Timeout must be >= 0 (0 means unlimited)")
+        if not 0.05 <= interval <= 60.0:
+            raise Error("Interval must be between 0.05 and 60 seconds")
+        if not 0.0 <= settle <= 30.0:
+            raise Error("Settle window must be between 0 and 30 seconds")
+        deadline = None if timeout == 0 else time.monotonic() + timeout
+        # Capture baseline before scanning so writes during the initial scan are never missed.
+        fingerprint = self.messages_fingerprint(session)
+        result = self.inbox(
+            session,
+            reader,
+            all_messages=False,
+            direct_only=direct_only,
+            kinds=kinds,
+            sender=sender,
+            thread=thread,
+        )
+        if result.messages:
+            return result, False
+
+        def _final_timeout_check():
+            final = self.inbox(
+                session,
+                reader,
+                all_messages=False,
+                direct_only=direct_only,
+                kinds=kinds,
+                sender=sender,
+                thread=thread,
+            )
+            if final.messages:
+                return final, False
+            return Snapshot(messages=[], warnings=final.warnings), True
+
+        while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                return _final_timeout_check()
+            current = self.messages_fingerprint(session)
+            if current == fingerprint:
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return _final_timeout_check()
+                    sleep_for = min(interval, remaining)
+                else:
+                    sleep_for = interval
+                time.sleep(sleep_for)
+                continue
+            fingerprint = current
+            # Briefly retry if a newly synced file is still being written.
+            for attempt in range(3):
+                result = self.inbox(
+                    session,
+                    reader,
+                    all_messages=False,
+                    direct_only=direct_only,
+                    kinds=kinds,
+                    sender=sender,
+                    thread=thread,
+                )
+                if result.messages:
+                    if settle > 0:
+                        wait_settle = settle
+                        if deadline is not None:
+                            wait_settle = min(wait_settle, max(0.0, deadline - time.monotonic()))
+                        if wait_settle > 0:
+                            time.sleep(wait_settle)
+                        fingerprint = self.messages_fingerprint(session)
+                        result = self.inbox(
+                            session,
+                            reader,
+                            all_messages=False,
+                            direct_only=direct_only,
+                            kinds=kinds,
+                            sender=sender,
+                            thread=thread,
+                        )
+                    if result.messages:
+                        return result, False
+                    break
+                if not result.warnings or attempt == 2:
+                    break
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return _final_timeout_check()
+                    time.sleep(min(0.2, interval, remaining))
+                else:
+                    time.sleep(min(0.2, interval))
 
     def ack(self, session, reader, message_ids):
         parts = self._receipt_parts(session, reader)
@@ -271,7 +672,45 @@ class Store:
             os.fsync(fd)
         return result.warnings
 
-    def reply(self, session, sender, message_id, body):
+    def ack_matching(
+        self,
+        session,
+        reader,
+        *,
+        direct_only=False,
+        kinds=None,
+        sender=None,
+        thread=None,
+    ):
+        """Explicitly acknowledge all currently unread messages matching filters."""
+        result = self.inbox(
+            session,
+            reader,
+            all_messages=False,
+            direct_only=direct_only,
+            kinds=kinds,
+            sender=sender,
+            thread=thread,
+        )
+        ids = [m["id"] for m in result.messages]
+        if not ids:
+            return [], result.warnings
+        warnings = self.ack(session, reader, ids)
+        return ids, warnings
+
+    def reply(
+        self,
+        session,
+        sender,
+        message_id,
+        body,
+        *,
+        reply_all=False,
+        kind="note",
+        subject=None,
+        refs=None,
+        key=None,
+    ):
         checked(message_id, ID, "message ID")
         result = self.scan(session)
         original = next((m for m in result.messages if m["id"] == message_id), None)
@@ -282,6 +721,299 @@ class Store:
             )
         if not self.addressed(original, sender):
             raise Error("Reply requires a message addressed to your alias or all")
+        if reply_all:
+            orig_to = message_recipients(original)
+            if "all" in orig_to:
+                target = ["all"]
+            else:
+                others = [r for r in orig_to if r != sender and r != original["from"]]
+                target = [original["from"], *others]
+        else:
+            target = [original["from"]]
         return self.send(
-            session, sender, original["from"], body, thread=original["thread"], parent=message_id
+            session,
+            sender,
+            target,
+            body,
+            thread=original["thread"],
+            parent=message_id,
+            kind=kind,
+            subject=subject,
+            refs=refs,
+            key=key,
         ), result.warnings
+
+    def threads(self, session):
+        """Compute read-only thread summaries ordered by latest activity."""
+        snapshot = self.scan(session)
+        replied_ids = {m["in_reply_to"] for m in snapshot.messages if m["in_reply_to"] is not None}
+        grouped: dict[str, list[dict]] = {}
+        for message in snapshot.messages:
+            grouped.setdefault(message["thread"], []).append(message)
+        summaries = []
+        for thread_id, messages in grouped.items():
+            subject = next((message_subject(m) for m in messages if message_subject(m)), None)
+            if subject is None:
+                first_line = messages[0]["body"].strip().splitlines()[0]
+                subject = first_line[:80]
+            participants = []
+            seen = set()
+            for m in messages:
+                if m["from"] not in seen:
+                    seen.add(m["from"])
+                    participants.append(m["from"])
+            kinds = sorted({message_kind(m) for m in messages})
+            open_questions = sum(
+                1 for m in messages if message_kind(m) in OPEN_KINDS and m["id"] not in replied_ids
+            )
+            last = messages[-1]
+            summaries.append(
+                {
+                    "thread": thread_id,
+                    "subject": subject,
+                    "count": len(messages),
+                    "participants": participants,
+                    "kinds": kinds,
+                    "first_ts": messages[0]["ts"],
+                    "last_ts": last["ts"],
+                    "last_from": last["from"],
+                    "last_id": last["id"],
+                    "open_questions": open_questions,
+                }
+            )
+        summaries.sort(key=lambda item: (item["last_ts"], item["thread"]), reverse=True)
+        return summaries, snapshot.warnings
+
+    def status(self, session, reader=None):
+        """Compute a read-only session digest for fast context recovery."""
+        record = self.metadata(session)
+        snapshot = self.scan(session)
+        messages = snapshot.messages
+        warnings = list(snapshot.warnings)
+        replied_ids = {m["in_reply_to"] for m in messages if m["in_reply_to"] is not None}
+
+        peers: dict[str, dict] = {}
+        for m in messages:
+            entry = peers.get(m["from"])
+            if entry is None:
+                peers[m["from"]] = {"alias": m["from"], "messages": 1, "last_ts": m["ts"]}
+            else:
+                entry["messages"] += 1
+                if m["ts"] > entry["last_ts"]:
+                    entry["last_ts"] = m["ts"]
+        peer_list = sorted(peers.values(), key=lambda p: (-p["last_ts"], p["alias"]))
+
+        open_items = [
+            {
+                "id": m["id"],
+                "thread": m["thread"],
+                "ts": m["ts"],
+                "from": m["from"],
+                "to": message_recipients(m),
+                "kind": message_kind(m),
+                "subject": message_subject(m) or m["body"].strip().splitlines()[0][:80],
+            }
+            for m in messages
+            if message_kind(m) in OPEN_KINDS and m["id"] not in replied_ids
+        ]
+
+        highlights = [
+            {
+                "id": m["id"],
+                "thread": m["thread"],
+                "ts": m["ts"],
+                "from": m["from"],
+                "to": message_recipients(m),
+                "kind": message_kind(m),
+                "subject": message_subject(m) or m["body"].strip().splitlines()[0][:80],
+            }
+            for m in messages
+            if message_kind(m) in HIGHLIGHT_KINDS
+        ][-5:]
+
+        unread = None
+        if reader is not None:
+            inbox_snap = self.inbox(session, reader, all_messages=False)
+            unread = len(inbox_snap.messages)
+            for w in inbox_snap.warnings:
+                if w not in warnings:
+                    warnings.append(w)
+
+        artifact_list, artifact_warnings = self.artifacts(session)
+        warnings.extend(artifact_warnings)
+
+        return {
+            "session": session,
+            "goal": record["goal"],
+            "created": record["created"],
+            "message_count": len(messages),
+            "thread_count": len({m["thread"] for m in messages}),
+            "artifact_count": len(artifact_list),
+            "unread_count": unread,
+            "peers": peer_list,
+            "open_questions": open_items,
+            "recent_highlights": highlights,
+        }, warnings
+
+    def attach(self, session, source_path):
+        """Publish an immutable, content-addressed artifact into the session."""
+        self.metadata(session)
+        src = Path(source_path)
+        try:
+            handle = os.open(src, os.O_RDONLY | os.O_NONBLOCK)
+        except FileNotFoundError:
+            raise Error(f"Artifact source does not exist: {source_path}") from None
+        with os.fdopen(handle, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise Error(f"Artifact source must be a regular file: {source_path}")
+            if info.st_size > ARTIFACT_LIMIT:
+                raise Error(f"Artifact exceeds {ARTIFACT_LIMIT} bytes: {source_path}")
+            data = stream.read(ARTIFACT_LIMIT + 1)
+        if len(data) > ARTIFACT_LIMIT:
+            raise Error(f"Artifact exceeds {ARTIFACT_LIMIT} bytes: {source_path}")
+        digest = hashlib.sha256(data).hexdigest()
+        safe_name = _sanitize_artifact_basename(src.name)
+        artifact_name = f"{digest[:16]}-{safe_name}"
+        checked(artifact_name, ARTIFACT_NAME, "artifact name")
+        with directory(self.home, "sessions", session, "artifacts", create=True) as fd:
+            try:
+                publish(fd, artifact_name, data)
+            except FileExistsError:
+                existing = read_bytes(fd, artifact_name, ARTIFACT_LIMIT)
+                if hashlib.sha256(existing).hexdigest() != digest:
+                    raise Error(f"Conflicting artifact already exists: {artifact_name}") from None
+        return {
+            "name": artifact_name,
+            "sha256": digest,
+            "bytes": len(data),
+            "ref": f"artifact:{artifact_name}",
+        }
+
+    def artifacts(self, session):
+        """List immutable artifacts stored in the session."""
+        self.metadata(session)
+        items, warnings = [], []
+        try:
+            with directory(self.home, "sessions", session, "artifacts") as fd:
+                for name in sorted(os.listdir(fd)):
+                    if name.startswith("."):
+                        continue
+                    try:
+                        checked(name, ARTIFACT_NAME, "artifact name")
+                        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                        if not stat.S_ISREG(info.st_mode):
+                            raise Error(f"Not a regular file: {name!r}")
+                        items.append(
+                            {"name": name, "bytes": info.st_size, "ref": f"artifact:{name}"}
+                        )
+                    except (Error, OSError) as exc:
+                        warnings.append(f"artifact {name!r}: {exc}")
+        except FileNotFoundError:
+            return [], []
+        return items, warnings
+
+    def fetch_artifact(self, session, name):
+        """Read an immutable artifact's bytes safely and verify its content digest."""
+        self.metadata(session)
+        clean = name.removeprefix("artifact:")
+        checked(clean, ARTIFACT_NAME, "artifact name")
+        component(clean)
+        with directory(self.home, "sessions", session, "artifacts") as fd:
+            data = read_bytes(fd, clean, ARTIFACT_LIMIT)
+        expected_prefix = clean.split("-", 1)[0]
+        actual_prefix = hashlib.sha256(data).hexdigest()[:16]
+        if actual_prefix != expected_prefix:
+            raise Error(
+                f"Artifact {clean!r} failed digest verification; file may be truncated or corrupted"
+            )
+        return data
+
+    def search(
+        self,
+        session,
+        query,
+        *,
+        regex=False,
+        case_sensitive=False,
+        kinds=None,
+        sender=None,
+        thread=None,
+        since_ms=None,
+    ):
+        """Search message subjects, bodies, and refs without acknowledging."""
+        if not isinstance(query, str) or not query:
+            raise Error("Search query must be non-empty")
+        flags = 0 if case_sensitive else re.IGNORECASE
+        if regex:
+            try:
+                pattern = re.compile(query, flags)
+            except re.error as exc:
+                raise Error(f"Invalid regular expression: {exc}") from exc
+            matcher = lambda text: pattern.search(text) is not None  # noqa: E731
+        else:
+            needle = query if case_sensitive else query.lower()
+            matcher = (  # noqa: E731
+                (lambda text: needle in text)
+                if case_sensitive
+                else (lambda text: needle in text.lower())
+            )
+
+        snapshot = self.scan(session)
+        candidates = self.filter_messages(
+            snapshot.messages, kinds=kinds, sender=sender, thread=thread, since_ms=since_ms
+        )
+        matched = []
+        for m in candidates:
+            haystacks = [m["body"]]
+            subj = message_subject(m)
+            if subj:
+                haystacks.append(subj)
+            haystacks.extend(message_refs(m))
+            if any(matcher(text) for text in haystacks):
+                matched.append(m)
+        snapshot.messages = matched
+        return snapshot
+
+    def doctor(self, session=None, reader=None):
+        """Run read-only health and sync diagnostics on the mailbox."""
+        report = {
+            "ok": True,
+            "home": str(self.home),
+            "home_exists": self.home.exists(),
+            "state_home": str(self.state_home),
+            "state_outside_home": not self.state_home.is_relative_to(self.home),
+            "session": session,
+            "issues": [],
+            "tmp_files": [],
+        }
+        if session is None:
+            records, warnings = self.sessions()
+            report["session_count"] = len(records)
+            report["issues"].extend(warnings)
+            report["ok"] = len(report["issues"]) == 0
+            return report
+
+        self.metadata(session)
+        snapshot = self.scan(session)
+        report["message_count"] = len(snapshot.messages)
+        report["issues"].extend(snapshot.warnings)
+
+        with directory(self.home, "sessions", session, "messages") as fd:
+            for name in sorted(os.listdir(fd)):
+                if name.endswith(".tmp"):
+                    report["tmp_files"].append(name)
+
+        artifact_list, artifact_warnings = self.artifacts(session)
+        report["artifact_count"] = len(artifact_list)
+        report["issues"].extend(artifact_warnings)
+
+        if reader is not None:
+            inbox_snap = self.inbox(session, reader, all_messages=False)
+            report["unread_count"] = len(inbox_snap.messages)
+            for w in inbox_snap.warnings:
+                if w not in report["issues"]:
+                    report["issues"].append(w)
+
+        report["ok"] = len(report["issues"]) == 0
+        return report

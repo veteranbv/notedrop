@@ -1,9 +1,11 @@
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -194,7 +196,7 @@ class CLITest(unittest.TestCase):
         )
         parsed = shlex.split(command)[1:]
         self.assertEqual(json.loads(self.run_cli(*parsed).stdout), [])
-        self.assertIn("CLAUDE.md is a relative symlink", result.stdout)
+        self.assertNotIn("CLAUDE.md", result.stdout)
         self.assertFalse((self.root / "state").exists())
 
     def test_source_launcher_works_through_symlink_outside_checkout(self):
@@ -216,6 +218,319 @@ class CLITest(unittest.TestCase):
         human = self.run_cli("--as", "bob", "inbox").stdout
         self.assertNotIn("\x1b", human)
         self.assertIn("\\x1b", human)
+
+    def test_group_routing_metadata_and_reply_all_cli(self):
+        sent = json.loads(
+            self.run_cli(
+                "--as",
+                "alice",
+                "send",
+                "bob,carol",
+                "Review retry logic",
+                "--kind",
+                "handoff",
+                "--subject",
+                "Retry patch",
+                "--ref",
+                "src/client.py@abc123",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(sent["to"], ["bob", "carol"])
+        self.assertEqual(sent["kind"], "handoff")
+        self.assertEqual(sent["subject"], "Retry patch")
+        self.assertEqual(sent["refs"], ["src/client.py@abc123"])
+
+        reply = json.loads(
+            self.run_cli(
+                "--as",
+                "bob",
+                "reply",
+                sent["id"],
+                "LGTM, handing off to carol",
+                "--all",
+                "--kind",
+                "decision",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(reply["to"], ["alice", "carol"])
+        self.assertEqual(reply["kind"], "decision")
+
+        summary = json.loads(self.run_cli("--as", "carol", "inbox", "--summary", "--json").stdout)
+        self.assertEqual(len(summary), 2)
+        self.assertNotIn("body", summary[0])
+        self.assertEqual(summary[0]["subject"], "Retry patch")
+        self.assertIn("Retry patch", self.run_cli("--as", "carol", "inbox", "--summary").stdout)
+
+    def test_wait_timeout_and_immediate_delivery_cli(self):
+        timed = self.run_cli(
+            "--as", "bob", "wait", "--timeout", "0.1", "--interval", "0.05", "--json", code=4
+        )
+        self.assertEqual(json.loads(timed.stdout), [])
+        sent = json.loads(
+            self.run_cli(
+                "--as", "alice", "send", "bob", "Ready now", "--kind", "question", "--json"
+            ).stdout
+        )
+        got = json.loads(
+            self.run_cli(
+                "--as",
+                "bob",
+                "wait",
+                "--timeout",
+                "1",
+                "--interval",
+                "0.05",
+                "--kind",
+                "question",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(got, [sent])
+        self.assertFalse((self.root / "state").exists())
+
+    def test_status_threads_tail_and_filtered_export_cli(self):
+        q = json.loads(
+            self.run_cli(
+                "--as",
+                "alice",
+                "send",
+                "bob",
+                "Open question",
+                "--kind",
+                "question",
+                "--subject",
+                "Config design",
+                "--json",
+            ).stdout
+        )
+        d = json.loads(
+            self.run_cli(
+                "--as",
+                "bob",
+                "send",
+                "all",
+                "We chose option B",
+                "--kind",
+                "decision",
+                "--subject",
+                "Decision B",
+                "--json",
+            ).stdout
+        )
+        status = json.loads(self.run_cli("--as", "bob", "status", "--json").stdout)
+        self.assertEqual(status["message_count"], 2)
+        self.assertEqual(status["unread_count"], 1)
+        self.assertEqual([item["id"] for item in status["open_questions"]], [q["id"]])
+        self.assertIn("Config design", self.run_cli("status").stdout)
+
+        threads = json.loads(self.run_cli("threads", "--json").stdout)
+        self.assertEqual(len(threads), 2)
+        self.assertIn("Decision B", self.run_cli("threads").stdout)
+
+        tail_lines = self.run_cli("tail", "-n", "1", "--json").stdout.splitlines()
+        self.assertEqual(len(tail_lines), 1)
+        self.assertEqual(json.loads(tail_lines[0])["id"], d["id"])
+
+        exported = [
+            json.loads(line)
+            for line in self.run_cli(
+                "export", "--kind", "decision", "--since", "1h", "--tail", "5", "--format", "jsonl"
+            ).stdout.splitlines()
+        ]
+        self.assertEqual([m["id"] for m in exported], [d["id"]])
+        self.assertFalse((self.root / "state").exists())
+
+    def test_attach_artifacts_and_fetch_cli(self):
+        sample = self.root / "notes.txt"
+        sample.write_text("artifact payload\n", encoding="utf-8")
+        info = json.loads(self.run_cli("attach", str(sample), "--json").stdout)
+        self.assertTrue(info["ref"].startswith("artifact:"))
+        listed = json.loads(self.run_cli("artifacts", "--json").stdout)
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]["ref"], info["ref"])
+        fetched = self.run_cli("fetch", info["ref"]).stdout
+        self.assertEqual(fetched, "artifact payload\n")
+        out_path = self.root / "fetched.txt"
+        self.run_cli("fetch", info["ref"], "-o", str(out_path))
+        self.assertEqual(out_path.read_text(encoding="utf-8"), "artifact payload\n")
+        # Refuses overwrite without --force, succeeds with --force, and never follows symlinks.
+        self.run_cli("fetch", info["ref"], "-o", str(out_path), code=2)
+        self.run_cli("fetch", info["ref"], "-o", str(out_path), "--force")
+        outside = self.root / "target.txt"
+        outside.write_text("keep", encoding="utf-8")
+        link_out = self.root / "link.txt"
+        link_out.symlink_to(outside)
+        self.run_cli("fetch", info["ref"], "-o", str(link_out), "--force", code=2)
+        self.assertEqual(outside.read_text(encoding="utf-8"), "keep")
+
+    def test_idempotent_key_search_tree_ack_all_and_doctor_cli(self):
+        m1 = json.loads(
+            self.run_cli(
+                "--as",
+                "alice",
+                "send",
+                "bob,carol",
+                "Investigate 429 retry spike",
+                "--kind",
+                "question",
+                "--subject",
+                "Retry spike",
+                "--key",
+                "retry-spike-1",
+                "--json",
+            ).stdout
+        )
+        m1_retry = json.loads(
+            self.run_cli(
+                "--as",
+                "alice",
+                "send",
+                "bob,carol",
+                "Investigate 429 retry spike",
+                "--kind",
+                "question",
+                "--subject",
+                "Retry spike",
+                "--key",
+                "retry-spike-1",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(m1, m1_retry)
+        self.run_cli(
+            "--as", "alice", "send", "bob", "Different body", "--key", "retry-spike-1", code=2
+        )
+
+        r1 = json.loads(
+            self.run_cli(
+                "--as", "bob", "reply", m1["id"], "Branch A reply", "--all", "--json"
+            ).stdout
+        )
+        self.run_cli("--as", "carol", "reply", r1["id"], "Sub-reply on A", "--all", "--json")
+
+        tree_out = self.run_cli("tree", m1["thread"]).stdout
+        self.assertIn("Retry spike", tree_out)
+        self.assertIn("└─", tree_out)
+
+        found = json.loads(self.run_cli("search", "429", "--json").stdout)
+        self.assertEqual([m["id"] for m in found], [m1["id"]])
+
+        acked = json.loads(
+            self.run_cli("--as", "carol", "ack", "--all", "--thread", m1["thread"], "--json").stdout
+        )
+        self.assertEqual(set(acked), {m1["id"], r1["id"]})
+        self.assertEqual(json.loads(self.run_cli("--as", "carol", "inbox", "--json").stdout), [])
+
+        doc = json.loads(self.run_cli("--as", "carol", "doctor", "--json").stdout)
+        self.assertTrue(doc["ok"])
+        self.assertEqual(doc["unread_count"], 0)
+        (self.root / "mail" / "sessions" / self.session / "messages" / "bad.json").write_text("{")
+        bad_doc = json.loads(self.run_cli("doctor", "--json", code=3).stdout)
+        self.assertFalse(bad_doc["ok"])
+
+    def test_wait_handles_sigterm_cleanly(self):
+        ready = self.root / "wait-ready"
+        harness = (
+            "import pathlib, sys, time, notedrop.cli, notedrop.store; "
+            "ready = pathlib.Path(sys.argv[1]); "
+            "real_sleep = time.sleep; "
+            "notedrop.store.time.sleep = lambda s: (ready.write_text('1'), real_sleep(s))[1]; "
+            "raise SystemExit(notedrop.cli.main("
+            "['--as', 'bob', 'wait', '--timeout', '0', '--interval', '0.05']))"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", harness, str(ready)],
+            env=self.env,
+            cwd=REPO,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while not ready.exists():
+                self.assertIsNone(proc.poll(), "wait process exited before reaching wait loop")
+                self.assertLess(time.monotonic(), deadline, "wait process did not become ready")
+                time.sleep(0.01)
+            proc.send_signal(signal.SIGTERM)
+            stdout, stderr = proc.communicate(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        self.assertEqual(proc.returncode, 143)
+        self.assertEqual(stdout, "")
+        self.assertEqual(stderr, "")
+
+    def test_fetch_force_rejects_fifo_without_blocking(self):
+        sample = self.root / "payload.txt"
+        sample.write_text("data\n", encoding="utf-8")
+        ref = self.run_cli("attach", str(sample)).stdout.strip()
+        fifo = self.root / "out.fifo"
+        os.mkfifo(fifo)
+        result = self.run_cli("fetch", ref, "-o", str(fifo), "--force", code=2)
+        self.assertIn("not a regular file", result.stderr)
+
+    def test_tail_follow_reports_new_scan_warnings(self):
+        self.run_cli("--as", "alice", "send", "bob", "Initial marker")
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "notedrop", "tail", "-f", "--summary", "--interval", "0.05"],
+            env=self.env,
+            cwd=REPO,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            # Reading the flushed initial line guarantees main() installed SIGTERM and started.
+            first_line = proc.stdout.readline()
+            self.assertIn("Initial marker", first_line)
+            bad = self.root / "mail" / "sessions" / self.session / "messages" / "late-bad.json"
+            bad.write_text("{", encoding="utf-8")
+            warning_line = proc.stderr.readline()
+            proc.send_signal(signal.SIGTERM)
+            _, rest_stderr = proc.communicate(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        self.assertEqual(proc.returncode, 143)
+        self.assertIn("late-bad.json", warning_line + rest_stderr)
+
+    def test_tree_renders_deep_reply_chain_without_recursion_error(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        from notedrop.cli import print_tree
+
+        root_id = f"{0:032x}"
+        chain = []
+        for idx in range(1100):
+            mid = f"{idx:032x}"
+            chain.append(
+                {
+                    "v": 2,
+                    "id": mid,
+                    "session": self.session,
+                    "ts": 1767268800000 + idx,
+                    "from": "alice" if idx % 2 == 0 else "bob",
+                    "to": ["bob" if idx % 2 == 0 else "alice"],
+                    "thread": root_id,
+                    "in_reply_to": None if idx == 0 else f"{idx - 1:032x}",
+                    "kind": "note",
+                    "subject": None,
+                    "refs": [],
+                    "body": f"reply {idx}",
+                }
+            )
+        buf = StringIO()
+        with redirect_stdout(buf):
+            print_tree(chain)
+        lines = buf.getvalue().splitlines()
+        self.assertEqual(len(lines), 1100)
+        self.assertIn("reply 1099", lines[-1])
 
 
 if __name__ == "__main__":

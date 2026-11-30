@@ -10,9 +10,10 @@ documented format. The CLI creates files; it does not migrate or repair them.
   session.json
   SESSION.md
   AGENTS.md
-  CLAUDE.md -> AGENTS.md
   messages/
     <32-hex-message-id>.json
+  artifacts/                      # created on demand by `attach`
+    <16-hex-sha256>-<safe-name>
 ```
 
 The prefix uses local time, and the random suffix reduces cross-machine name
@@ -29,44 +30,68 @@ sessions and continues listing valid ones with exit code 3.
 
 `SESSION.md` records the initial goal and labeled fields for any unspecified
 deliverable and success criteria. Record subsequent decisions in messages.
-`AGENTS.md` is self-contained. `CLAUDE.md` is a relative symlink, not a copy.
-No file depends on a relative path back to the code repository.
+`AGENTS.md` is self-contained. Sessions contain only ordinary regular files
+(no symlinks). No file depends on a relative path back to the code repository.
 
 ## Message
 
+The CLI publishes schema `v: 2` messages and preserves read-only compatibility
+with existing `v: 1` messages (string `to`, omitting `kind`, `subject`, and
+`refs`) without ever rewriting published files.
+
 ```json
 {
-  "v": 1,
-  "id": "11111111111141118111111111111111",
+  "v": 2,
+  "id": "0195012345677abc8def0123456789ab",
   "session": "20260101-1200-demo-collab-1a2b3c4d",
   "ts": 1767268800000,
   "from": "alice",
-  "to": "bob",
-  "thread": "11111111111141118111111111111111",
+  "to": ["bob", "carol"],
+  "thread": "0195012345677abc8def0123456789ab",
   "in_reply_to": null,
+  "kind": "question",
+  "subject": "Compare discovery and client findings",
+  "refs": ["src/client.py@a1b2c3d"],
   "body": "What worked, and where is the evidence?"
 }
 ```
 
 All fields are required; unknown fields or versions are rejected. Timestamps
 are integer Unix epoch milliseconds between 1970 and the end of year 9999.
-The CLI creates UUID4 IDs; readers accept 32 lowercase hex characters for
-message, thread, and parent IDs. New threads use their first message's ID.
-Replies address the explicit parent's author and preserve its thread ID.
-`send --thread ID` can add to a thread whose root is not available locally.
-A reader does not reject an otherwise valid reply because its parent is
-missing. Display ordering uses `(ts, id)` and is not causal ordering.
+The CLI creates time-sortable RFC 9562 UUIDv7 IDs; readers accept any 32
+lowercase hex characters for message, thread, and parent IDs. New threads use
+their first message's ID. Replies address the explicit parent's author (or all
+participants with `reply --all`, preserving `["all"]` on broadcasts) and
+preserve its thread ID. `send --thread ID` can add to a thread whose root is
+not available locally. A reader does not reject an otherwise valid reply
+because its parent is missing. Display ordering uses `(ts, id)` and is not
+causal ordering.
 
-Aliases match `^[a-z0-9][a-z0-9._-]{0,63}$`. `all` is reserved for broadcast
-recipients. Own broadcasts are excluded from the sender's inbox. A direct
-message to yourself is allowed. The sender always comes from the resolved
-CLI identity. That convention does not prevent impersonation outside the CLI.
+Aliases match `^[a-z0-9][a-z0-9._-]{0,63}$`. `to` is a non-empty list of 1 to
+64 unique recipient aliases; `["all"]` is reserved for broadcasts and cannot
+be combined with specific aliases. Own broadcasts are excluded from the
+sender's inbox. A direct message including yourself in `to` is allowed. The
+sender always comes from the resolved CLI identity. That convention does not
+prevent impersonation outside the CLI.
+
+`kind` is one of `note`, `question`, `handoff`, `decision`, `blocker`, or
+`closeout`. `subject` is `null` or a nonblank single-line UTF-8 string of at
+most 200 bytes. `refs` is a list of 0 to 32 nonblank single-line UTF-8 strings
+of at most 512 bytes each.
 
 Bodies must be nonblank and at most 65,536 UTF-8 bytes. Stdin preserves
 newlines; specify `--stdin` explicitly. The entire JSON file is bounded to
 512 KiB before parsing, allowing JSON escaping overhead. Duplicate JSON
 keys, nonfinite numbers, invalid UTF-8, deep parse failures, and non-regular
 files are diagnosed. Hidden files and names not ending in `.json` are ignored.
+
+## Artifacts
+
+`attach PATH` publishes an immutable, content-addressed regular file under
+`sessions/<session>/artifacts/<sha256[:16]>-<safe-name>` (at most 5 MiB) using
+the same exclusive atomic publication as messages. Re-attaching identical bytes
+under the same sanitized name is idempotent. `artifacts` lists regular artifact
+files without following symlinks, and `fetch` reads them via `O_NOFOLLOW`.
 
 Readers inspect all other `.json` files, including provider-renamed copies.
 Identical validated records with one ID appear once. If records disagree
@@ -84,15 +109,25 @@ directory and removes the temporary name. Published content is never edited.
 
 The temporary and final names briefly refer to the same completed file.
 Persistent hard links are not part of the replicated format. A sync client
-only needs to copy the completed regular files and the instruction symlink.
-After a crash, leftover `.tmp` files are ignored. The CLI does not remove
-unknown temporary files because another process could still own them.
+only needs to copy ordinary regular files. After a crash, leftover `.tmp`
+files are ignored (and reported by `doctor`). The CLI does not remove unknown
+temporary files because another process could still own them.
+
+When `--key TOKEN` is supplied to `send` or `reply`, the CLI derives a
+deterministic 32-hex ID from `SHA-256("notedrop:v2:key\0" + session + "\0" +
+sender + "\0" + key)[:16]`. It checks validated records by ID across the
+messages directory (including provider-renamed copies) before publishing. If
+that message already exists with identical content fields (`from`, `to`,
+`thread`, `in_reply_to`, `kind`, `subject`, `refs`, `body`), the CLI returns
+the existing record idempotently; if the key was reused for different content
+or refers to a conflicted ID, the CLI fails with exit code `2`.
 
 Directory descriptors and `O_NOFOLLOW` prevent following symlinks beneath
 configured data and state roots. Regular-file checks and nonblocking opens
 also avoid treating devices or FIFOs as messages. Configured roots themselves
 are resolved explicitly, allowing a user-chosen path through a symlink.
-Instruction symlinks are intentional; message and receipt symlinks are not.
+`fetch -o PATH` writes via `O_NOFOLLOW` and `O_EXCL` by default, refusing to
+overwrite an existing file unless `--force` is supplied.
 
 If a filesystem cannot publish safely, the command fails without a fallback
 that replaces existing files. If an error occurs after publication, the
@@ -117,7 +152,8 @@ against valid, locally available messages addressed to the selected reader.
 If a disk error interrupts a multi-ID ack, a subset may exist; retrying the
 same IDs is safe.
 
-`inbox`, `show`, `reply`, and `export` do not acknowledge. Reads do not create state.
+`inbox`, `wait`, `tail`, `show`, `reply`, `status`, `threads`, `tree`,
+`search`, `doctor`, and `export` do not acknowledge. Reads do not create state.
 Changing the local data-root path or local state directory creates a separate
 reader namespace, so messages can appear unread again. Sync only the data
 tree, not the state tree. The CLI rejects state at or beneath the data root;
@@ -152,7 +188,9 @@ A valid result with scan warnings returns 3, including an empty thread export.
 - 2: invalid input or operational failure. A write error after publication
   reports that the final file may already exist.
 - 3: usable but incomplete scan results; diagnostics explain omitted records.
-- 130: interruption; check for publication before retrying a write.
+- 4: `wait` timed out with no matching unread messages.
+- 130: interruption (`SIGINT`); check for publication before retrying a write.
+- 143: termination (`SIGTERM`); clean shutdown for cancelled background waits.
 
 A reply may publish successfully and then return 3 for unrelated bad files
 found during its scan. Receiving its message ID or JSON object confirms local
