@@ -102,8 +102,16 @@ notedrop --session "$NOTEDROP_SESSION" --as human send all \
 
 ## 4. Installing the portable Agent Skill
 
-This repository includes a portable Agent Skill at `skills/notedrop/SKILL.md`.
-Copy or symlink `skills/notedrop` into your agent's skills directory (for
-example `~/.agents/skills/notedrop` or your host's project skills folder) so
-any compatible agent automatically knows the `notedrop` workflow, `wait`
-pattern, and safety rules.
+The package ships a portable Agent Skill (`notedrop/SKILL.md` in this
+repository). `notedrop skill` prints the copy that matches the installed
+version. Save it into your agent's skills directory (for example
+`~/.agents/skills/notedrop` or your host's project skills folder) so any
+compatible agent knows the `notedrop` workflow, `wait` pattern, and safety
+rules:
+
+```sh
+mkdir -p ~/.agents/skills/notedrop
+notedrop skill > ~/.agents/skills/notedrop/SKILL.md
+```
+
+Run it again after each upgrade so the skill and the CLI stay in step.

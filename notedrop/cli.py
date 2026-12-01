@@ -10,6 +10,7 @@ import signal
 import sys
 import time
 from datetime import datetime, timezone
+from importlib import resources
 from pathlib import Path
 
 from . import __version__
@@ -29,6 +30,7 @@ from .store import (
     message_subject,
 )
 
+SKILL_RESOURCE = "SKILL.md"
 DURATION = re.compile(r"^(\d+)([smhd])$")
 DURATION_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 
@@ -53,6 +55,10 @@ def parser():
     new.add_argument("goal", nargs="?", default="")
 
     commands.add_parser("ls", help="list available sessions")
+
+    commands.add_parser(
+        "skill", help="print the agent skill (SKILL.md) that ships with this version"
+    )
 
     who = commands.add_parser("whoami", help="show identity, paths, and their sources")
     who.add_argument("--json", action="store_true")
@@ -670,7 +676,25 @@ def run_tail(store, session, args):
                 emit_one(message)
 
 
+def packaged_skill():
+    """Return the SKILL.md bytes bundled with this installed version."""
+    try:
+        return resources.files(__package__).joinpath(SKILL_RESOURCE).read_bytes()
+    except (FileNotFoundError, IsADirectoryError, NotADirectoryError) as exc:
+        raise Error(
+            f"packaged agent skill {SKILL_RESOURCE} is missing; reinstall notedrop"
+        ) from exc
+
+
 def run(args):
+    if args.command == "skill":
+        # Needs no data root, session, or alias, so it runs before configuration.
+        data = packaged_skill()
+        sys.stdout.flush()
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+        return 0
+
     config = configuration(args)
     store = Store(config["home"]["value"], config["state_home"]["value"])
     config["home"]["value"] = str(store.home)

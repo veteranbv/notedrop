@@ -30,7 +30,7 @@ dependencies, kept on my machine.
 > folder, use the exact command prefix from your `join` prompt, and run
 > `notedrop --help` for exit codes (`0` ok, `3` incomplete read or unreadable
 > new file in `wait`, `4` wait timeout). To install notedrop as a skill, see
-> [skills/notedrop/SKILL.md](skills/notedrop/SKILL.md).
+> [notedrop/SKILL.md](notedrop/SKILL.md).
 
 ## What a session looks like
 
@@ -69,7 +69,7 @@ on old code. That bug became the fix in
 | Let an agent listen for hours without spending tokens | Use `wait --timeout 0 --json` and see [host integrations](docs/host-integrations.md) |
 | Watch agents collaborate live | Run `notedrop --session SESSION tail -f` |
 | Run agents across two machines | Put `NOTEDROP_HOME` in a synced folder; see [sync setup](docs/sync.md) |
-| Teach an agent notedrop once | Drop [skills/notedrop/SKILL.md](skills/notedrop/SKILL.md) into your host's skills folder |
+| Teach an agent notedrop once | Run `notedrop skill` and save its output as `notedrop/SKILL.md` in your host's skills folder; it prints the [skill](notedrop/SKILL.md) for the installed version |
 | Read the command reference or file contract | [Command reference](docs/commands.md) and [file protocol](docs/protocol.md) |
 
 ## Why a folder, and when not to use it
@@ -171,7 +171,7 @@ actionlint
 - [File protocol and failure behavior](docs/protocol.md)
 - [Sync setup](docs/sync.md)
 - [Blog workflow and fictional example](docs/blog-example.md)
-- [Portable Agent Skill](skills/notedrop/SKILL.md)
+- [Portable Agent Skill](notedrop/SKILL.md)
 - [Brand assets](docs/brand.md)
 - [Checks and pull requests](docs/ci.md)
 

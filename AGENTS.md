@@ -61,7 +61,8 @@ docs/protocol.md for the file contract. Sessions contain only regular files
 Keep the core dependency-free and synchronous. Match the documented v1
 schema; do not silently migrate messages. Put filesystem primitives in
 notedrop/fs.py, storage behavior in notedrop/store.py, CLI behavior in
-notedrop/cli.py, and session instructions in notedrop/instructions.py.
+notedrop/cli.py, session instructions in notedrop/instructions.py, and the
+portable agent skill in notedrop/SKILL.md (printed by `notedrop skill`).
 
 Run `python3 -m unittest discover -s tests -v`. Include regression tests for
 changes to publication, routing, read receipts, and replication behavior.
