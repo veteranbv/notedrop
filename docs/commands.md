@@ -16,6 +16,7 @@ synced data folder at `~/.local/state/notedrop` (override with
 | --- | --- |
 | `new SLUG ['goal']` | Create a session, print its name on stdout, and print a `join` reminder on stderr |
 | `ls` | List sessions and goals |
+| `skill` | Print the agent skill (SKILL.md) bundled with the installed version; needs no session, alias, or data root |
 | `whoami [--json]` | Show resolved settings and their sources |
 | `join SESSION` | Print a self-contained starter prompt for the selected alias |
 | `send TO ['body'] [--stdin] [--thread ID] [--kind K] [--subject S] [--ref R] [--key K] [--json]` | Publish a message to one alias, comma-separated aliases, or `all` (`--key` makes retries idempotent) |
