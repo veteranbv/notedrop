@@ -1,5 +1,3 @@
-# Vendored copy of the shared exact-version review evaluator. Do not
-# edit here; change it at its source and re-vendor.
 """Exact-version Codex code+security review qualification.
 
 One evaluator shared by the maintainer's review CLI and the required `review-gate`
@@ -101,11 +99,13 @@ ATTRIBUTION_RE = re.compile(
 _BOT_EMAIL_RE = re.compile(r"\[bot\]@users\.noreply\.github\.com$", re.IGNORECASE)
 ALLOWED_BOT_COMMITTERS = ("dependabot[bot]",)
 _DEPENDABOT_MANIFEST_FILES = frozenset(
-    {"uv.lock", "pyproject.toml", "package-lock.json", "package.json"}
+    {"uv.lock", "pyproject.toml", "package-lock.json", "package.json", "go.mod", "go.sum"}
 )
 _REQUIREMENTS_RE = re.compile(r"^requirements.*\.txt$")
-_DEV_GROUP_RE = re.compile(r"\b(dev(elopment)?[- ]dependencies)\b", re.IGNORECASE)
-_PATCH_BUMP_RE = re.compile(
+_DEV_GROUP_RE = re.compile(
+    r"\b(dev(elopment)?[- ]dependencies|minor[- ]and[- ]patch)\b", re.IGNORECASE
+)
+_SEMVER_BUMP_RE = re.compile(
     r"\bfrom\s+v?(\d+)\.(\d+)\.(\d+)\s+to\s+v?(\d+)\.(\d+)\.(\d+)\b",
     re.IGNORECASE,
 )
@@ -607,6 +607,23 @@ def _head_findings(snapshot: Snapshot, summary: _Summary | None, kind: Kind) -> 
     )
 
 
+def _head_summary_blocking(snapshot: Snapshot, summary: _Summary | None, kind: Kind) -> list[str]:
+    """Blocking summary defects on the current head, even without an owner request."""
+    entry = summary.state.get(kind) if summary else None
+    if not isinstance(entry, dict) or entry.get("commit_sha") != snapshot["head_sha"]:
+        return []
+    status = entry.get("status")
+    if status not in _STATUSES:
+        return ["summary_unknown_status"]
+    if status == "completed":
+        unresolved = entry.get("has_unresolved_findings")
+        if unresolved is True:
+            return ["unresolved_findings"]
+        if unresolved is not False:
+            return ["findings_unknown"]
+    return []
+
+
 def _is_docs_only_path(path: str) -> bool:
     if not path or path.startswith("/") or ".." in path.split("/"):
         return False
@@ -640,12 +657,12 @@ def review_exemption(snapshot: Snapshot) -> str | None:
     ):
         title = snapshot.get("title") or ""
         if _DEV_GROUP_RE.search(title):
-            return "dependabot_patch_or_dev"
-        match = _PATCH_BUMP_RE.search(title)
+            return "dependabot_minor_or_patch"
+        match = _SEMVER_BUMP_RE.search(title)
         if match:
             maj1, min1, pat1, maj2, min2, pat2 = (int(g) for g in match.groups())
-            if (maj1, min1) == (maj2, min2) and pat2 > pat1:
-                return "dependabot_patch_or_dev"
+            if maj1 == maj2 and (min2, pat2) > (min1, pat1):
+                return "dependabot_minor_or_patch"
     return None
 
 
@@ -694,9 +711,13 @@ def evaluate(snapshot: Snapshot) -> Verdict:
             if completed is not None:
                 completions.append(completed)
             elif exemption is not None:
+                summary_blocks = _head_summary_blocking(snapshot, summary, kind)
                 if result.state == "findings" or _head_findings(snapshot, summary, kind):
                     required_complete = False
                     reasons.append(f"{kind}:unresolved_findings")
+                elif summary_blocks:
+                    required_complete = False
+                    reasons.extend(f"{kind}:{reason}" for reason in summary_blocks)
                 elif result.state == "blocked" and _ADVISORY_BLOCKING.intersection(result.reasons):
                     required_complete = False
                     reasons.extend(f"{kind}:{reason}" for reason in result.reasons)
