@@ -1,22 +1,57 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# Cancel superseded PR validation only; every main run keeps its own group.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    runs-on: ubuntu-slim
+    timeout-minutes: 2
+    outputs:
+      docs_only: ${{ steps.filter.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Classify changed paths
+        id: filter
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${BASE_SHA:-}" ]] || [[ "${BASE_SHA}" == "0000000000000000000000000000000000000000" ]] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mapfile -t files < <(git diff --no-renames --name-only "${BASE_SHA}...HEAD")
+          if [[ "${#files[@]}" -eq 0 ]]; then
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          docs_only="true"
+          for f in "${files[@]}"; do
+            if [[ ! "$f" =~ ^(docs/.*\.md|README\.md|AGENTS\.md)$ ]]; then
+              docs_only="false"
+              break
+            fi
+          done
+          echo "docs_only=${docs_only}" >> "$GITHUB_OUTPUT"
+          echo "Classified ${#files[@]} changed files: docs_only=${docs_only}"
+
   tests:
     name: tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    needs: [changes]
+    if: ${{ needs.changes.outputs.docs_only != 'true' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
@@ -35,6 +70,8 @@ jobs:
         run: python -m unittest discover -s tests -v
 
   quality:
+    needs: [changes]
+    if: ${{ needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -94,15 +131,29 @@ jobs:
 
   ci:
     # Keep one stable required check when the test matrix changes.
-    if: always()
-    needs: [tests, quality]
-    runs-on: ubuntu-24.04
+    if: ${{ always() }}
+    needs: [changes, tests, quality]
+    runs-on: ubuntu-slim
     timeout-minutes: 2
     steps:
       - name: Require every check to pass
+        shell: bash
         env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
           TESTS_RESULT: ${{ needs.tests.result }}
           QUALITY_RESULT: ${{ needs.quality.result }}
         run: |
-          test "${TESTS_RESULT}" = success
-          test "${QUALITY_RESULT}" = success
+          set -euo pipefail
+          if [[ "${CHANGES_RESULT}" != "success" ]]; then
+            echo "::error::Change detection incomplete: changes=${CHANGES_RESULT}"
+            exit 1
+          fi
+          expected="success"
+          if [[ "${DOCS_ONLY}" == "true" ]]; then
+            expected="skipped"
+          fi
+          if [[ "${TESTS_RESULT}" != "${expected}" || "${QUALITY_RESULT}" != "${expected}" ]]; then
+            echo "::error::Checks incomplete (docs_only=${DOCS_ONLY}): tests=${TESTS_RESULT} quality=${QUALITY_RESULT} (expected ${expected})"
+            exit 1
+          fi
