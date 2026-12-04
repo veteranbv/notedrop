@@ -80,7 +80,10 @@ def scan_workflows(workflows_dir: Path) -> list[Violation]:
         if workflow_path.name not in TRUSTED_PRT_WORKFLOWS:
             violations.extend(
                 Violation(
-                    workflow_path, line, GATED_EVENT, f"only {', '.join(sorted(TRUSTED_PRT_WORKFLOWS))} may run on it"
+                    workflow_path,
+                    line,
+                    GATED_EVENT,
+                    f"only {', '.join(sorted(TRUSTED_PRT_WORKFLOWS))} may run on it",
                 )
                 for line in gated_event_lines(text)
             )

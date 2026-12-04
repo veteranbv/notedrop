@@ -7,6 +7,11 @@ name: Dependabot Auto-Merge
 #
 # Trust: `pull_request_target` never checks out or executes PR code. It reads
 # Dependabot metadata from GitHub's API and calls `gh pr merge --auto`.
+# Owner policy explicitly allows `--auto` for Dependabot PRs only: `.github/`
+# paths are excluded from the review exemption in `review_contract.py`, so
+# workflow changes still require an owner-requested Codex review and cannot
+# forge `review-gate`. For `github-actions` PRs, `--auto` merges automatically
+# once that review completes.
 
 on:
   pull_request_target:  # zizmor: ignore[dangerous-triggers]
