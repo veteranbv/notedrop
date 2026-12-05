@@ -20,6 +20,7 @@ from .fs import (
     publish,
     read_bytes,
     read_json,
+    read_regular_file,
 )
 from .instructions import AGENT_GUIDE
 
@@ -890,19 +891,7 @@ class Store:
         """Publish an immutable, content-addressed artifact into the session."""
         self.metadata(session)
         src = Path(source_path)
-        try:
-            handle = os.open(src, os.O_RDONLY | os.O_NONBLOCK)
-        except FileNotFoundError:
-            raise Error(f"Artifact source does not exist: {source_path}") from None
-        with os.fdopen(handle, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                raise Error(f"Artifact source must be a regular file: {source_path}")
-            if info.st_size > ARTIFACT_LIMIT:
-                raise Error(f"Artifact exceeds {ARTIFACT_LIMIT} bytes: {source_path}")
-            data = stream.read(ARTIFACT_LIMIT + 1)
-        if len(data) > ARTIFACT_LIMIT:
-            raise Error(f"Artifact exceeds {ARTIFACT_LIMIT} bytes: {source_path}")
+        data = read_regular_file(src, ARTIFACT_LIMIT)
         digest = hashlib.sha256(data).hexdigest()
         safe_name = _sanitize_artifact_basename(src.name)
         artifact_name = f"{digest[:16]}-{safe_name}"
