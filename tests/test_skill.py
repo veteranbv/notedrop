@@ -33,8 +33,6 @@ class SkillCommandTest(unittest.TestCase):
 
     def test_prints_packaged_skill_byte_for_byte_without_configuration(self):
         env = {k: v for k, v in os.environ.items() if not k.startswith("NOTEDROP_")}
-        # A state home inside the data root is a configuration error for every
-        # mailbox command; `skill` must not read configuration at all.
         env.update(
             NOTEDROP_HOME=str(self.root / "missing"),
             NOTEDROP_STATE_HOME=str(self.root / "missing" / "state"),

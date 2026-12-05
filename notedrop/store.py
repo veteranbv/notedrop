@@ -76,7 +76,6 @@ def uuid7_hex(ts_ms: int | None = None) -> str:
     with _UUID7_LOCK:
         if ts_ms > _UUID7_LAST_TS:
             _UUID7_LAST_TS = ts_ms
-            # Leave at least 2048 strictly monotonic slots within the same millisecond.
             _UUID7_LAST_SEQ = secrets.randbelow(2048)
             seq = _UUID7_LAST_SEQ
         elif ts_ms == _UUID7_LAST_TS and _UUID7_LAST_SEQ < 0xFFF:
@@ -296,7 +295,6 @@ class Store:
             os.mkdir("messages", 0o700, dir_fd=fd)
             publish(fd, "SESSION.md", summary.encode("utf-8"))
             publish(fd, "AGENTS.md", AGENT_GUIDE.encode("utf-8"))
-            # Metadata is published last. Sync may still deliver these out of order.
             publish(fd, "session.json", json_bytes(record))
         return name
 
@@ -610,7 +608,6 @@ class Store:
                 time.sleep(sleep_for)
                 continue
             fingerprint = current
-            # Check newly arrived files; settle before treating a new warning as unreadable.
             for attempt in range(3):
                 result = self.inbox(
                     session,
@@ -658,7 +655,6 @@ class Store:
                     if attempt < 2:
                         fingerprint = after_settle
                         continue
-                    # Keep fingerprint at the last scanned state so the outer loop rescans.
                     break
                 result = self.inbox(
                     session,
@@ -689,7 +685,6 @@ class Store:
         with directory(self.state_home, *parts, create=True) as fd:
             for message_id in dict.fromkeys(message_ids):
                 try:
-                    # An empty, exclusively created marker is already a complete receipt.
                     handle = os.open(
                         message_id,
                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,

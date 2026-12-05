@@ -20,7 +20,6 @@ import time
 from pathlib import Path
 from types import ModuleType
 
-# Vendored; the contract sits beside this script.
 CONTRACT = Path(__file__).with_name("review_contract.py")
 ATTEMPTS = 3
 
@@ -30,7 +29,7 @@ def _load_contract() -> ModuleType:
     if spec is None or spec.loader is None:
         raise SystemExit(f"::error::Trusted evaluator missing at {CONTRACT}")
     module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module  # dataclasses resolve annotations via sys.modules
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 

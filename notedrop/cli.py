@@ -461,7 +461,6 @@ def markdown(session, messages, warnings, thread=None):
         if refs:
             lines.append(f"- Refs: {', '.join(refs)}")
         lines.append("")
-        # Indent verbatim text so a peer's Markdown cannot replace transcript headings.
         lines.extend("    " + line for line in message["body"].split("\n"))
         lines.append("")
     return "\n".join(lines) + "\n"
@@ -688,7 +687,6 @@ def packaged_skill():
 
 def run(args):
     if args.command == "skill":
-        # Needs no data root, session, or alias, so it runs before configuration.
         data = packaged_skill()
         sys.stdout.flush()
         sys.stdout.buffer.write(data)

@@ -70,6 +70,11 @@ class CLITest(unittest.TestCase):
             for line in self.run_cli("export", "--format", "jsonl").stdout.splitlines()
         ]
         self.assertEqual({r["id"] for r in records}, {sent["id"], response["id"]})
+        heading = "# Not a transcript heading"
+        self.run_cli("--as", "alice", "send", "bob", "--stdin", data=heading + "\n\nstill the body")
+        transcript = self.run_cli("export").stdout
+        self.assertIn("\n    " + heading + "\n", transcript)
+        self.assertNotIn("\n" + heading + "\n", transcript)
 
     def test_configuration_precedence_and_no_global_state(self):
         env = dict(self.env, NOTEDROP_ALIAS="carol")
@@ -93,7 +98,6 @@ class CLITest(unittest.TestCase):
         messages = self.root / "mail" / "sessions" / self.session / "messages"
         original = messages / f"{sent['id']}.json"
         before = original.read_bytes()
-        # Sync providers can rename copies; lookup must use the validated record ID.
         original.rename(messages / "provider-copy.json")
         self.assertEqual(json.loads(self.run_cli("show", sent["id"], "--json").stdout), sent)
         human = self.run_cli("--as", "observer", "show", sent["id"]).stdout
@@ -358,7 +362,6 @@ class CLITest(unittest.TestCase):
         out_path = self.root / "fetched.txt"
         self.run_cli("fetch", info["ref"], "-o", str(out_path))
         self.assertEqual(out_path.read_text(encoding="utf-8"), "artifact payload\n")
-        # Refuses overwrite without --force, succeeds with --force, and never follows symlinks.
         self.run_cli("fetch", info["ref"], "-o", str(out_path), code=2)
         self.run_cli("fetch", info["ref"], "-o", str(out_path), "--force")
         outside = self.root / "target.txt"
@@ -487,7 +490,6 @@ class CLITest(unittest.TestCase):
             text=True,
         )
         try:
-            # Reading the flushed initial line guarantees main() installed SIGTERM and started.
             first_line = proc.stdout.readline()
             self.assertIn("Initial marker", first_line)
             bad = self.root / "mail" / "sessions" / self.session / "messages" / "late-bad.json"
@@ -542,7 +544,6 @@ class CLITest(unittest.TestCase):
         messages_dir = self.root / "mail" / "sessions" / self.session / "messages"
         (messages_dir / "preexisting-corrupt.json").write_text("{", encoding="utf-8")
 
-        # Write commands and wait delivery return 0 even with unrelated scan warnings on stderr.
         waited = self.run_cli("--as", "bob", "wait", "--timeout", "1", "--json", code=0)
         self.assertEqual(json.loads(waited.stdout), [sent])
         self.assertIn("warning", waited.stderr)
@@ -554,7 +555,6 @@ class CLITest(unittest.TestCase):
         acked = self.run_cli("--as", "bob", "ack", sent["id"], code=0)
         self.assertIn("warning", acked.stderr)
 
-        # Read and diagnostic commands continue returning 3 on incomplete scans.
         for cmd in (
             ("--as", "bob", "inbox", "--all", "--json"),
             ("show", sent["id"], "--json"),
@@ -569,7 +569,6 @@ class CLITest(unittest.TestCase):
                 res = self.run_cli(*cmd, code=3)
                 self.assertIn("warning" if cmd[0] != "doctor" else "", res.stderr)
 
-        # Wait waking solely on a newly arriving unreadable file exits 3 (synchronized readiness).
         ready = self.root / "wait-unreadable-ready"
         harness = (
             "import pathlib, sys, time, notedrop.cli, notedrop.store; "
@@ -614,7 +613,6 @@ class CLITest(unittest.TestCase):
         self.assertIn(f"join {session_name}", created.stderr)
         self.assertIn(str(custom_home.resolve()), created.stderr)
 
-        # When invoked via bin/notedrop with no notedrop on PATH, join emits the resolved launcher.
         clean_env = dict(self.env, PATH=str(Path(sys.executable).parent))
         joined = self.run_cli(
             "--home",

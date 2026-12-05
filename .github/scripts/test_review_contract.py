@@ -1,7 +1,5 @@
 # Vendored copy of the shared review-contract smoke test. Do not edit here;
 # change it at its source and re-vendor.
-# Standard-library smoke test for the vendored review contract; the full
-# conformance matrix runs at the source (tools/tests/test_review_contract.py).
 """The vendored contract loads uninstalled and still qualifies review evidence.
 
 The fixture is real Codex evidence with every identity replaced by a synthetic
@@ -26,7 +24,7 @@ FIXTURE = HERE / "fixtures" / "codex_review" / "synthetic_review.json"
 _spec = importlib.util.spec_from_file_location("review_contract", CONTRACT)
 assert _spec is not None and _spec.loader is not None
 rc = importlib.util.module_from_spec(_spec)
-sys.modules[_spec.name] = rc  # dataclasses resolve annotations via sys.modules
+sys.modules[_spec.name] = rc
 _spec.loader.exec_module(rc)
 
 TRAILER = "Co-Authored-By: Claude <noreply@example.test>"

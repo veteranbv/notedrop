@@ -331,7 +331,7 @@ def _lifecycle_epoch(snapshot: Snapshot) -> datetime | None:
 class _Summary:
     state: dict[str, object]
     rows: dict[Kind, tuple[str, str, datetime | None]]
-    security_head: str | None = None  # full head of a single completed v1 security marker
+    security_head: str | None = None
     security_marker: bool = False  # any codex-security-review marker, any version or status
 
 
@@ -681,14 +681,13 @@ def evaluate(snapshot: Snapshot) -> Verdict:
     reasons.extend(_identity_violations(snapshot))
     epoch = _lifecycle_epoch(snapshot)
     for comment in snapshot["comments"]:
-        # An edited current-generation request makes its authorization ambiguous.
         created = parse_time(comment["created_at"])
         if (
             comment["edited"]
             and (epoch is None or (created is not None and created > epoch))
             and comment["author"] == snapshot["owner"]
             and _request_kinds(comment["body"])
-            and snapshot["head_sha"] in _SHA_RE.findall(comment["body"])  # any claim on this head
+            and snapshot["head_sha"] in _SHA_RE.findall(comment["body"])
         ):
             reasons.append("request_edited")
             break

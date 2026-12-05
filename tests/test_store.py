@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from notedrop.instructions import AGENT_GUIDE
-from notedrop.store import BODY_LIMIT, Error, Store
+from notedrop.store import BODY_LIMIT, Error, Store, uuid7_hex
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -41,6 +41,20 @@ class MailboxTest(unittest.TestCase):
         path = self.messages / (name or f"{message['id']}.json")
         path.write_text(json.dumps(message), encoding="utf-8")
         return path
+
+    def test_session_metadata_is_published_last(self):
+        from notedrop import store as store_mod
+
+        names = []
+        real_publish = store_mod.publish
+
+        def record(fd, name, content):
+            names.append(name)
+            return real_publish(fd, name, content)
+
+        with patch("notedrop.store.publish", side_effect=record):
+            self.store.new("publish-order", "Goal")
+        self.assertEqual(names, ["SESSION.md", "AGENTS.md", "session.json"])
 
     def test_session_layout_and_regular_files(self):
         self.assertRegex(self.session, r"^\d{8}-\d{4}-test-job-[0-9a-f]{8}$")
@@ -392,7 +406,6 @@ class MailboxTest(unittest.TestCase):
         shutil.copy2(self.messages / f"{question['id']}.json", peer_messages)
         reply, _ = peer.reply(self.session, "bob", question["id"], "Answer")
         peer.ack(self.session, "bob", [question["id"]])
-        # The author's clock goes backwards while its next message is offline.
         with patch("notedrop.store.time.time_ns", return_value=1000):
             late = self.send("Late broadcast", to="all")
         note = peer.send(self.session, "bob", "all", "Peer finding")
@@ -407,7 +420,6 @@ class MailboxTest(unittest.TestCase):
         self.assertEqual({m["id"] for m in peer.inbox(self.session, "bob").messages}, {late["id"]})
         self.assertIn(question["id"], self.ids())
         self.assertEqual(self.ids(reader="alice"), {reply["id"], note["id"]})
-        # Parent absence on a third reader must not invalidate the reply.
         third = Store(self.root / "third-mail", self.root / "third-state")
         shutil.copytree(
             self.store.home, third.home, symlinks=True, ignore=shutil.ignore_patterns("messages")
@@ -459,12 +471,10 @@ class MailboxTest(unittest.TestCase):
             self.send("Bad mix", to=["all", "bob"])
 
     def test_wait_wakes_coalesces_burst_and_never_acks(self):
-        # Timeout when empty.
         snap, timed_out = self.store.wait(self.session, "bob", timeout=0.15, interval=0.05)
         self.assertTrue(timed_out)
         self.assertEqual(snap.messages, [])
 
-        # Wakes on matching message and coalesces a burst within settle window.
         def deliver_burst():
             time.sleep(0.08)
             self.send("FYI broadcast", sender="alice", to="all", kind="note")
@@ -489,7 +499,6 @@ class MailboxTest(unittest.TestCase):
         self.assertFalse(timed_out)
         self.assertEqual(len(snap.messages), 2)
         self.assertEqual([m["kind"] for m in snap.messages], ["question", "blocker"])
-        # Wait must never acknowledge or create receipt state.
         self.assertFalse(self.store.state_home.exists())
 
     def test_status_and_threads_compute_open_questions_and_highlights(self):
@@ -529,7 +538,6 @@ class MailboxTest(unittest.TestCase):
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["name"], first["name"])
 
-        # Symlink inside artifacts/ is diagnosed and refused.
         artifacts_dir = self.path / "artifacts"
         outside = self.root / "secret.txt"
         outside.write_text("do not read")
@@ -676,7 +684,6 @@ class MailboxTest(unittest.TestCase):
         def churn():
             i = 0
             while not stop.is_set():
-                # Valid messages to another peer keep changing the directory fingerprint.
                 self.send(f"other-{i}", sender="alice", to="carol")
                 i += 1
                 time.sleep(0.01)
@@ -703,6 +710,19 @@ class MailboxTest(unittest.TestCase):
         scanned = self.store.scan(self.session).messages
         self.assertEqual([m["id"] for m in scanned], [m["id"] for m in sent])
         self.assertEqual([m["body"] for m in scanned], [f"msg-{i}" for i in range(12)])
+
+    def test_uuid7_keeps_2048_monotonic_slots_in_one_millisecond(self):
+        def maximum(span):
+            return span - 1
+
+        with (
+            patch("notedrop.store.secrets.randbelow", side_effect=maximum),
+            patch("notedrop.store._UUID7_LAST_TS", -1),
+            patch("notedrop.store._UUID7_LAST_SEQ", 0),
+        ):
+            identifiers = [uuid7_hex(1_800_000_000_000) for _ in range(2048)]
+        sequences = [(int(value, 16) >> 64) & 0xFFF for value in identifiers]
+        self.assertEqual(sequences, list(range(sequences[0], sequences[0] + 2048)))
 
     def test_fetch_artifact_rejects_corrupted_or_truncated_content(self):
         src = self.root / "report.bin"
@@ -772,7 +792,6 @@ class MailboxTest(unittest.TestCase):
         self.assertTrue(any("upgrade notedrop" in w for w in snap.warnings))
 
     def test_wait_wakes_on_new_unreadable_file_and_ignores_preexisting(self):
-        # Pre-existing unreadable file must not wake wait or cause a re-wake loop.
         (self.messages / "preexisting-bad.json").write_text("{", encoding="utf-8")
         snap, timed_out = self.store.wait(
             self.session, "bob", timeout=0.12, interval=0.05, settle=0.05
@@ -780,7 +799,6 @@ class MailboxTest(unittest.TestCase):
         self.assertTrue(timed_out)
         self.assertEqual(snap.messages, [])
 
-        # Newly arriving unreadable file that persists across settle wakes wait with warnings.
         real_sleep = time.sleep
         dropped = False
 
@@ -801,7 +819,6 @@ class MailboxTest(unittest.TestCase):
         self.assertEqual(snap.messages, [])
         self.assertTrue(any("upgrade notedrop" in w for w in snap.warnings))
 
-        # Re-arming wait after that file exists does not re-wake on it.
         snap2, timed_out2 = self.store.wait(
             self.session, "bob", timeout=0.12, interval=0.05, settle=0.05
         )
