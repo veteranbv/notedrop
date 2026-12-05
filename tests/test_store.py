@@ -639,11 +639,14 @@ class MailboxTest(unittest.TestCase):
                 self.send("Arrived during initial scan", sender="alice", to="bob")
             return result
 
+        started = time.monotonic()
         with patch.object(self.store, "inbox", side_effect=racing_inbox):
             snap, timed_out = self.store.wait(
-                self.session, "bob", timeout=1.0, interval=0.05, settle=0.0
+                self.session, "bob", timeout=2.0, interval=0.05, settle=0.0
             )
+        elapsed = time.monotonic() - started
         self.assertFalse(timed_out)
+        self.assertLess(elapsed, 0.5)
         self.assertEqual(len(snap.messages), 1)
         self.assertEqual(snap.messages[0]["body"], "Arrived during initial scan")
 

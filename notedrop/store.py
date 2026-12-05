@@ -368,6 +368,10 @@ class Store:
         with directory(self.home, "sessions", session, "messages") as fd:
             return dir_fingerprint(fd, ".json")
 
+    def baseline_and_read(self, session, read):
+        baseline = self.messages_fingerprint(session)
+        return baseline, read()
+
     def send(
         self,
         session,
@@ -566,16 +570,17 @@ class Store:
         if not 0.0 <= settle <= 30.0:
             raise Error("Settle window must be between 0 and 30 seconds")
         deadline = None if timeout == 0 else time.monotonic() + timeout
-        # Capture baseline before scanning so writes during the initial scan are never missed.
-        fingerprint = self.messages_fingerprint(session)
-        result = self.inbox(
+        fingerprint, result = self.baseline_and_read(
             session,
-            reader,
-            all_messages=False,
-            direct_only=direct_only,
-            kinds=kinds,
-            sender=sender,
-            thread=thread,
+            lambda: self.inbox(
+                session,
+                reader,
+                all_messages=False,
+                direct_only=direct_only,
+                kinds=kinds,
+                sender=sender,
+                thread=thread,
+            ),
         )
         if result.messages:
             return result, False

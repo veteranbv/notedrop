@@ -640,9 +640,7 @@ def run_tail(store, session, args):
         else:
             print_message(message, flush=True)
 
-    # Capture baseline before scanning so writes during the initial scan are never missed.
-    fingerprint = store.messages_fingerprint(session)
-    snapshot = store.scan(session)
+    fingerprint, snapshot = store.baseline_and_read(session, lambda: store.scan(session))
     filtered = store.filter_messages(
         snapshot.messages, kinds=kinds, sender=args.sender, thread=args.thread
     )
