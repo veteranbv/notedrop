@@ -114,13 +114,15 @@ files are ignored (and reported by `doctor`). The CLI does not remove unknown
 temporary files because another process could still own them.
 
 When `--key TOKEN` is supplied to `send` or `reply`, the CLI derives a
-deterministic 32-hex ID from `SHA-256("notedrop:v2:key\0" + session + "\0" +
-sender + "\0" + key)[:16]`. It checks validated records by ID across the
-messages directory (including provider-renamed copies) before publishing. If
-that message already exists with identical content fields (`from`, `to`,
-`thread`, `in_reply_to`, `kind`, `subject`, `refs`, `body`), the CLI returns
-the existing record idempotently; if the key was reused for different content
-or refers to a conflicted ID, the CLI fails with exit code `2`.
+deterministic 32-hex ID with `hashlib.sha256(payload).hexdigest()[:32]`.
+`payload` is the UTF-8 encoding of `notedrop:v2:key`, a NUL byte, the session
+name, a NUL byte, the sender, a NUL byte, and the key. It checks validated
+records by ID across the messages directory (including provider-renamed
+copies) before publishing. If that message already exists with identical
+content fields (`from`, `to`, `thread`, `in_reply_to`, `kind`, `subject`,
+`refs`, `body`), the CLI returns the existing record idempotently. If the key
+was reused for different content or refers to a conflicted ID, the CLI fails
+with exit code `2`.
 
 Directory descriptors and `O_NOFOLLOW` prevent following symlinks beneath
 configured data and state roots. Regular-file checks and nonblocking opens
