@@ -42,18 +42,35 @@ def directory(root: Path, *parts: str, create: bool = False):
         os.close(fd)
 
 
-def read_bytes(fd: int, name: str, limit: int) -> bytes:
-    handle = os.open(component(name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+def _read_checked(handle: int, label: str, limit: int) -> bytes:
     with os.fdopen(handle, "rb") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode):
-            raise Error(f"Not a regular file: {name!r}")
+            raise Error(f"Not a regular file: {label}")
         if info.st_size > limit:
-            raise Error(f"File exceeds {limit} bytes: {name!r}")
+            raise Error(f"File exceeds {limit} bytes: {label}")
         content = stream.read(limit + 1)
-        if len(content) > limit:
-            raise Error(f"File exceeds {limit} bytes: {name!r}")
-        return content
+    if len(content) > limit:
+        raise Error(f"File exceeds {limit} bytes: {label}")
+    return content
+
+
+def read_regular_file(path: Path, limit: int) -> bytes:
+    """Read up to `limit` bytes from a regular file without blocking on a FIFO."""
+    try:
+        handle = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError:
+        raise Error(f"Not a readable regular file: {path}") from None
+    except OSError as exc:
+        if exc.errno == errno.ENXIO:
+            raise Error(f"Not a regular file: {path}") from None
+        raise Error(f"Could not read {path}: {exc}") from exc
+    return _read_checked(handle, str(path), limit)
+
+
+def read_bytes(fd: int, name: str, limit: int) -> bytes:
+    handle = os.open(component(name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    return _read_checked(handle, repr(name), limit)
 
 
 def _unique_keys(pairs):
