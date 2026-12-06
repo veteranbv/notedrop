@@ -476,6 +476,61 @@ class CLITest(unittest.TestCase):
         result = self.run_cli("fetch", ref, "-o", str(fifo), "--force", code=2)
         self.assertIn("not a regular file", result.stderr)
 
+    def test_tail_does_not_miss_write_during_initial_scan(self):
+        from argparse import Namespace
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+
+        from notedrop.cli import run_tail
+        from notedrop.store import Store
+
+        class Delivered(Exception):
+            pass
+
+        store = Store(self.root / "mail", self.root / "state")
+        real_scan = store.scan
+        injected = False
+        output = StringIO()
+        started = time.monotonic()
+        real_sleep = time.sleep
+
+        def racing_scan(session):
+            nonlocal injected
+            result = real_scan(session)
+            if not injected:
+                injected = True
+                store.send(session, "alice", "bob", "Arrived during initial scan")
+            return result
+
+        def bounded_sleep(seconds):
+            if "Arrived during initial scan" in output.getvalue():
+                raise Delivered
+            if time.monotonic() - started > 1.5:
+                raise AssertionError(
+                    "tail never printed the message published during the initial scan"
+                )
+            real_sleep(min(seconds, 0.01))
+
+        args = Namespace(
+            lines=20,
+            interval=0.05,
+            follow=True,
+            kind=None,
+            sender=None,
+            thread=None,
+            summary=False,
+            json=True,
+        )
+        with (
+            redirect_stdout(output),
+            patch.object(store, "scan", side_effect=racing_scan),
+            patch("notedrop.cli.time.sleep", side_effect=bounded_sleep),
+            self.assertRaises(Delivered),
+        ):
+            run_tail(store, self.session, args)
+        self.assertIn("Arrived during initial scan", output.getvalue())
+
     def test_tail_follow_reports_new_scan_warnings(self):
         self.run_cli("--as", "alice", "send", "bob", "Initial marker")
         proc = subprocess.Popen(
