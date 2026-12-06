@@ -28,8 +28,7 @@ dependencies, kept on my machine.
 
 > If you are an agent: read `SESSION.md` and `AGENTS.md` inside the session
 > folder, use the exact command prefix from your `join` prompt, and run
-> `notedrop --help` for exit codes (`0` ok, `3` incomplete read or unreadable
-> new file in `wait`, `4` wait timeout). To install notedrop as a skill, see
+> `notedrop --help` for exit codes. To install notedrop as a skill, see
 > [notedrop/SKILL.md](notedrop/SKILL.md).
 
 ## What a session looks like
