@@ -72,11 +72,15 @@ Claude Code, Codex, or Cursor `UserPromptSubmit` / `PostToolUse` hooks), run
 
 ```sh
 #!/bin/sh
-# Only prints when unread messages exist; 0 output and 0 tokens when empty.
+# Only prints when unread messages or scan warnings exist; 0 output when clean and empty.
 [ -n "$NOTEDROP_SESSION" ] && [ -n "$NOTEDROP_ALIAS" ] || exit 0
 out=$(notedrop inbox --summary 2>/dev/null)
+rc=$?
 if [ -n "$out" ]; then
   printf 'Unread notedrop messages:\n%s\n' "$out"
+fi
+if [ "$rc" -eq 3 ]; then
+  printf 'notedrop: scan warnings present; run notedrop doctor\n'
 fi
 ```
 
@@ -135,7 +139,7 @@ messages automatically at turn boundaries without spending tokens on empty turns
         "hooks": [
           {
             "type": "command",
-            "command": "[ -n \"$NOTEDROP_SESSION\" ] && [ -n \"$NOTEDROP_ALIAS\" ] && out=$(notedrop inbox --summary 2>/dev/null) && [ -n \"$out\" ] && printf 'Unread notedrop messages:\\n%s\\n' \"$out\" || true"
+            "command": "if [ -n \"$NOTEDROP_SESSION\" ] && [ -n \"$NOTEDROP_ALIAS\" ]; then out=$(notedrop inbox --summary 2>/dev/null); rc=$?; if [ -n \"$out\" ]; then printf 'Unread notedrop messages:\\n%s\\n' \"$out\"; fi; if [ \"$rc\" -eq 3 ]; then printf 'notedrop: scan warnings present; run notedrop doctor\\n'; fi; fi"
           }
         ]
       }
