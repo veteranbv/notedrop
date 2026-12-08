@@ -9,6 +9,8 @@ import time
 import unittest
 from pathlib import Path
 
+from notedrop.store import BODY_LIMIT, REF_LIMIT_COUNT
+
 REPO = Path(__file__).resolve().parents[1]
 
 
@@ -690,6 +692,606 @@ class CLITest(unittest.TestCase):
         self.assertIn("Exit codes:", top_help)
         wait_help = self.run_cli("wait", "--help").stdout
         self.assertIn("Exit codes:", wait_help)
+
+    def test_flexible_global_flags_conflicts_and_double_dash(self):
+        bare_env = {k: v for k, v in self.env.items() if not k.startswith("NOTEDROP_")}
+        bare_env["NOTEDROP_STATE_HOME"] = self.env["NOTEDROP_STATE_HOME"]
+        mail_home = str(self.root / "mail")
+
+        # Global options before, after, and mixed with subcommand.
+        sent = json.loads(
+            self.run_cli(
+                "send",
+                "bob",
+                "Post-flags body",
+                "--home",
+                mail_home,
+                "--session",
+                self.session,
+                "--as",
+                "alice",
+                "--json",
+                env=bare_env,
+            ).stdout
+        )
+        inbox = json.loads(
+            self.run_cli(
+                "--home",
+                mail_home,
+                "inbox",
+                "--session",
+                self.session,
+                "--as",
+                "bob",
+                "--json",
+                env=bare_env,
+            ).stdout
+        )
+        self.assertEqual([m["id"] for m in inbox], [sent["id"]])
+
+        # Identical repeats succeed (pre+pre, post+post, pre+post).
+        self.run_cli(
+            "--home",
+            mail_home,
+            "--home",
+            mail_home,
+            "--as",
+            "bob",
+            "inbox",
+            "--as",
+            "bob",
+            "--session",
+            self.session,
+            "--session",
+            self.session,
+            env=bare_env,
+        )
+
+        # Conflicting values exit 2 across pre/post combinations and empty values.
+        for bad_args in (
+            ("--as", "alice", "--as", "bob", "whoami"),
+            ("whoami", "--as", "alice", "--as", "bob"),
+            ("--as", "alice", "whoami", "--as", "bob"),
+            ("--home", mail_home, "whoami", "--home", str(self.root / "other")),
+            ("--session", self.session, "whoami", "--session", "20260101-1200-other-12345678"),
+            ("--as", "", "inbox", "--as", "alice"),
+            ("--as", "alice", "inbox", "--as", ""),
+            ("--as", "", "inbox"),
+        ):
+            with self.subTest(bad_args=bad_args):
+                res = self.run_cli(*bad_args, env=bare_env, code=2)
+                self.assertIn("notedrop:", res.stderr)
+
+        # '--' ends option parsing so '--as alice' is passed literally as the body.
+        literal = json.loads(
+            self.run_cli("--as", "carol", "send", "bob", "--json", "--", "--as alice").stdout
+        )
+        self.assertEqual(literal["from"], "carol")
+        self.assertEqual(literal["body"], "--as alice")
+
+        reply_literal = json.loads(
+            self.run_cli(
+                "reply",
+                literal["id"],
+                "--as",
+                "bob",
+                "--json",
+                "--",
+                "--session fake",
+            ).stdout
+        )
+        self.assertEqual(reply_literal["from"], "bob")
+        self.assertEqual(reply_literal["body"], "--session fake")
+
+    def test_brief_cli_json_markdown_scoping_max_bytes_and_warnings(self):
+        injected_body = "Intro\n# Injected Heading\x1b[31m\rAfter"
+        q1 = json.loads(
+            self.run_cli(
+                "--as",
+                "alice",
+                "send",
+                "bob",
+                injected_body,
+                "--kind",
+                "question",
+                "--subject",
+                "Thread A",
+                "--json",
+            ).stdout
+        )
+        long_utf8 = "日本語テスト🚀" * 100
+        d1 = json.loads(
+            self.run_cli(
+                "--as",
+                "alice",
+                "send",
+                "all",
+                long_utf8,
+                "--kind",
+                "decision",
+                "--subject",
+                "Thread B",
+                "--json",
+            ).stdout
+        )
+
+        # Without --as: unread is omitted in JSON and Markdown.
+        no_alias_json = json.loads(self.run_cli("brief", "--json").stdout)
+        self.assertIsNone(no_alias_json["unread"])
+        self.assertIsNone(no_alias_json["unread_count"])
+        no_alias_md = self.run_cli("brief").stdout
+        self.assertNotIn("## Unread", no_alias_md)
+        self.assertIn("    # Injected Heading\\x1b[31m\\rAfter", no_alias_md)
+        self.assertNotRegex(no_alias_md, r"(?m)^# Injected Heading")
+        self.assertNotIn("\x1b", no_alias_md)
+        self.assertNotIn("\r", no_alias_md)
+
+        # With --as: includes unread without acknowledging or creating state_home.
+        with_alias_json = json.loads(self.run_cli("--as", "bob", "brief", "--json").stdout)
+        self.assertEqual(with_alias_json["unread_count"], 2)
+        self.assertEqual([m["id"] for m in with_alias_json["unread"]], [q1["id"], d1["id"]])
+        self.assertIn("## Unread", self.run_cli("--as", "bob", "brief").stdout)
+        self.assertFalse((self.root / "state").exists())
+
+        # --thread and --since scoping.
+        scoped_thread = json.loads(
+            self.run_cli("--as", "bob", "brief", "--thread", q1["thread"], "--json").stdout
+        )
+        self.assertEqual(scoped_thread["message_count"], 1)
+        self.assertEqual([m["id"] for m in scoped_thread["unread"]], [q1["id"]])
+        scoped_since = json.loads(self.run_cli("brief", "--since", "1h", "--json").stdout)
+        self.assertEqual([m["id"] for m in scoped_since["recent_highlights"]], [d1["id"]])
+
+        # Tight --max-bytes 512 keeps valid JSON <= 512 and valid Markdown <= 512.
+        tight_json_res = self.run_cli("--as", "bob", "brief", "--max-bytes", "512", "--json")
+        self.assertLessEqual(len(tight_json_res.stdout.encode("utf-8")), 512)
+        tight_json = json.loads(tight_json_res.stdout)
+        self.assertTrue(tight_json["truncated"])
+
+        tight_md_res = self.run_cli("--as", "bob", "brief", "--max-bytes", "512")
+        self.assertLessEqual(len(tight_md_res.stdout.encode("utf-8")), 512)
+        self.assertNotRegex(tight_md_res.stdout, r"(?m)^# Injected Heading")
+        self.assertNotIn("\x1b", tight_md_res.stdout)
+        self.assertNotIn("\r", tight_md_res.stdout)
+
+        # Too-small --max-bytes exits 2.
+        self.run_cli("brief", "--max-bytes", "100", code=2)
+
+        # Incomplete scan exits 3 with warning on stderr.
+        (self.root / "mail" / "sessions" / self.session / "messages" / "bad.json").write_text(
+            "{", encoding="utf-8"
+        )
+        warn_json = self.run_cli("--as", "bob", "brief", "--json", code=3)
+        self.assertEqual(json.loads(warn_json.stdout)["message_count"], 2)
+        self.assertIn("warning", warn_json.stderr)
+        warn_md = self.run_cli("--as", "bob", "brief", code=3)
+        self.assertIn("notedrop brief:", warn_md.stdout)
+        self.assertIn("warning", warn_md.stderr)
+
+    def test_send_and_reply_attach_and_body_file_cli(self):
+        att1 = self.root / "one.txt"
+        att2 = self.root / "two.bin"
+        att1.write_bytes(b"first attachment\n")
+        att2.write_bytes(b"\x00\x01\x02second")
+
+        sent = json.loads(
+            self.run_cli(
+                "--as",
+                "alice",
+                "send",
+                "bob",
+                "See files",
+                "--attach",
+                str(att1),
+                "--attach",
+                str(att2),
+                "--key",
+                "cli-attach-1",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(len(sent["refs"]), 2)
+        self.assertEqual(self.run_cli("fetch", sent["refs"][0]).stdout, "first attachment\n")
+
+        # Idempotent retry with identical files succeeds.
+        retry = json.loads(
+            self.run_cli(
+                "--as",
+                "alice",
+                "send",
+                "bob",
+                "See files",
+                "--attach",
+                str(att1),
+                "--attach",
+                str(att2),
+                "--key",
+                "cli-attach-1",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(retry, sent)
+
+        # Reply with repeatable --attach and deduplicated content-addressed ref.
+        body_file = self.root / "reply-body.txt"
+        body_file.write_text("Line 1 🚀\nLine 2 café\n", encoding="utf-8")
+        replied = json.loads(
+            self.run_cli(
+                "--as",
+                "bob",
+                "reply",
+                sent["id"],
+                "--body-file",
+                str(body_file),
+                "--attach",
+                str(att1),
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(replied["body"], "Line 1 🚀\nLine 2 café\n")
+        self.assertEqual(replied["refs"], [sent["refs"][0]])
+        artifacts_dir = self.root / "mail" / "sessions" / self.session / "artifacts"
+        before_artifacts = {p.name for p in artifacts_dir.iterdir()}
+        self.assertEqual(len(before_artifacts), 2)
+
+        # Key conflict with modified file exits 2 and leaves zero orphan artifacts.
+        modified = self.root / "modified.txt"
+        modified.write_bytes(b"modified content")
+        self.run_cli(
+            "--as",
+            "alice",
+            "send",
+            "bob",
+            "See files",
+            "--attach",
+            str(modified),
+            "--attach",
+            str(att2),
+            "--key",
+            "cli-attach-1",
+            code=2,
+        )
+        self.assertEqual({p.name for p in artifacts_dir.iterdir()}, before_artifacts)
+
+        # Failing 2nd attachment leaves zero orphan artifacts.
+        fresh = self.root / "fresh.txt"
+        fresh.write_bytes(b"never published")
+        self.run_cli(
+            "--as",
+            "alice",
+            "send",
+            "bob",
+            "Partial attach",
+            "--attach",
+            str(fresh),
+            "--attach",
+            str(self.root / "missing.txt"),
+            code=2,
+        )
+        self.assertEqual({p.name for p in artifacts_dir.iterdir()}, before_artifacts)
+
+        # REF_LIMIT_COUNT overflow rejects before writing any artifact.
+        ref_args = []
+        for idx in range(REF_LIMIT_COUNT):
+            ref_args.extend(["--ref", f"file/{idx}@1"])
+        self.run_cli(
+            "--as",
+            "alice",
+            "send",
+            "bob",
+            "Too many refs",
+            *ref_args,
+            "--attach",
+            str(fresh),
+            code=2,
+        )
+        self.assertEqual({p.name for p in artifacts_dir.iterdir()}, before_artifacts)
+
+        # FIFO rejected cleanly for both --attach and --body-file without blocking.
+        fifo = self.root / "input.fifo"
+        os.mkfifo(fifo)
+        self.run_cli("--as", "alice", "send", "bob", "fifo", "--attach", str(fifo), code=2)
+        self.run_cli("--as", "alice", "send", "bob", "--body-file", str(fifo), code=2)
+
+        # --body-file validation: multiline send, mutual exclusivity, >64 KiB, invalid UTF-8.
+        send_body_file = self.root / "send-body.txt"
+        send_body_file.write_text("First\nSecond\n", encoding="utf-8")
+        from_file = json.loads(
+            self.run_cli(
+                "--as", "alice", "send", "bob", "--body-file", str(send_body_file), "--json"
+            ).stdout
+        )
+        self.assertEqual(from_file["body"], "First\nSecond\n")
+
+        self.run_cli(
+            "--as", "alice", "send", "bob", "positional", "--body-file", str(send_body_file), code=2
+        )
+        self.run_cli(
+            "--as",
+            "alice",
+            "send",
+            "bob",
+            "--stdin",
+            "--body-file",
+            str(send_body_file),
+            data="stdin",
+            code=2,
+        )
+        self.run_cli(
+            "--as",
+            "alice",
+            "reply",
+            sent["id"],
+            "positional",
+            "--body-file",
+            str(send_body_file),
+            code=2,
+        )
+
+        oversized = self.root / "oversized.txt"
+        oversized.write_bytes(b"x" * (BODY_LIMIT + 1))
+        self.run_cli("--as", "alice", "send", "bob", "--body-file", str(oversized), code=2)
+
+        bad_utf8 = self.root / "bad-utf8.txt"
+        bad_utf8.write_bytes(b"\xff\xfe\xfd")
+        self.run_cli("--as", "alice", "send", "bob", "--body-file", str(bad_utf8), code=2)
+
+    def test_send_key_warns_to_stderr_and_exits_0_with_malformed_json(self):
+        (self.root / "mail" / "sessions" / self.session / "messages" / "corrupt.json").write_text(
+            "{", encoding="utf-8"
+        )
+        first = self.run_cli(
+            "--as", "alice", "send", "bob", "Keyed payload", "--key", "k1", "--json", code=0
+        )
+        self.assertIn("warning", first.stderr)
+        self.assertIn("corrupt.json", first.stderr)
+
+        retry = self.run_cli(
+            "--as", "alice", "send", "bob", "Keyed payload", "--key", "k1", "--json", code=0
+        )
+        self.assertEqual(json.loads(retry.stdout), json.loads(first.stdout))
+        self.assertIn("warning", retry.stderr)
+        self.assertIn("corrupt.json", retry.stderr)
+
+    def test_ls_json_tail_sort_and_malformed_session_warnings(self):
+        sessions_dir = self.root / "mail" / "sessions"
+        # Create sessions with same-minute names whose alphabetical order opposes created order.
+        zeta_name = "20260101-1200-zeta-11111111"
+        alpha_name = "20260101-1200-alpha-22222222"
+        broken_name = "20260101-1200-broken-33333333"
+
+        for name, created, goal in (
+            (zeta_name, 1_700_000_000_000, "Older zeta"),
+            (alpha_name, 1_700_000_005_000, "Newer alpha"),
+        ):
+            sdir = sessions_dir / name
+            (sdir / "messages").mkdir(parents=True)
+            (sdir / "session.json").write_text(
+                json.dumps({"v": 1, "name": name, "created": created, "goal": goal}),
+                encoding="utf-8",
+            )
+
+        broken_dir = sessions_dir / broken_name
+        broken_dir.mkdir(parents=True)
+        (broken_dir / "session.json").write_text("{", encoding="utf-8")
+
+        all_ls = self.run_cli("ls", "--json", code=3)
+        names = [item["name"] for item in json.loads(all_ls.stdout)]
+        self.assertEqual(names, [zeta_name, alpha_name, self.session])
+        self.assertIn(broken_name, all_ls.stderr)
+
+        # Malformed warnings are collected across all sessions before --tail slices.
+        tailed = self.run_cli("ls", "--tail", "1", "--json", code=3)
+        self.assertEqual([item["name"] for item in json.loads(tailed.stdout)], [self.session])
+        self.assertIn(broken_name, tailed.stderr)
+
+        zero_tail = self.run_cli("ls", "--tail", "0", "--json", code=3)
+        self.assertEqual(json.loads(zero_tail.stdout), [])
+        self.assertIn(broken_name, zero_tail.stderr)
+
+        self.run_cli("ls", "--tail", "-1", code=2)
+
+    def test_inbox_since_tail_and_search_tail_cli(self):
+        m1 = json.loads(self.run_cli("--as", "alice", "send", "bob", "topic one", "--json").stdout)
+        m2 = json.loads(self.run_cli("--as", "alice", "send", "bob", "topic two", "--json").stdout)
+        m3 = json.loads(
+            self.run_cli("--as", "alice", "send", "bob", "topic three", "--json").stdout
+        )
+        self.run_cli("--as", "bob", "ack", m3["id"])
+
+        unread_tail = json.loads(
+            self.run_cli("--as", "bob", "inbox", "--tail", "1", "--json").stdout
+        )
+        self.assertEqual([m["id"] for m in unread_tail], [m2["id"]])
+
+        since_recent = json.loads(
+            self.run_cli("--as", "bob", "inbox", "--since", "1h", "--json").stdout
+        )
+        self.assertEqual([m["id"] for m in since_recent], [m1["id"], m2["id"]])
+        since_future = json.loads(
+            self.run_cli("--as", "bob", "inbox", "--since", "2099-01-01T00:00:00Z", "--json").stdout
+        )
+        self.assertEqual(since_future, [])
+        self.run_cli("--as", "bob", "inbox", "--tail", "-1", code=2)
+
+        searched = json.loads(self.run_cli("search", "topic", "--tail", "2", "--json").stdout)
+        self.assertEqual([m["id"] for m in searched], [m2["id"], m3["id"]])
+        self.run_cli("search", "topic", "--tail", "-1", code=2)
+
+    def test_join_roles_focus_listen_peers_json_and_validation(self):
+        single = json.loads(
+            self.run_cli(
+                "--as",
+                "alice",
+                "join",
+                self.session,
+                "--role",
+                "Implementer",
+                "--focus",
+                "Write tests",
+                "--listen",
+                "--json",
+            ).stdout
+        )
+        self.assertIsInstance(single, dict)
+        self.assertEqual(single["alias"], "alice")
+        self.assertIn("Role: Implementer", single["prompt"])
+        self.assertIn("Focus: Write tests", single["prompt"])
+        self.assertIn("Then arm quiet background listening", single["prompt"])
+
+        # --peers ignores NOTEDROP_ALIAS from environment and emits list in JSON / '---' in text.
+        env_with_alias = dict(self.env, NOTEDROP_ALIAS="ignored-peer")
+        peers_json = json.loads(
+            self.run_cli(
+                "join",
+                self.session,
+                "--peers",
+                "alice,bob",
+                "--role",
+                "Reviewer",
+                "--focus",
+                "Audit diff",
+                "--listen",
+                "--json",
+                env=env_with_alias,
+            ).stdout
+        )
+        self.assertIsInstance(peers_json, list)
+        self.assertEqual([entry["alias"] for entry in peers_json], ["alice", "bob"])
+
+        peers_text = self.run_cli(
+            "join", self.session, "--peers", "alice,bob", env=env_with_alias
+        ).stdout
+        self.assertIn("\n---\n\n", peers_text)
+        self.assertNotIn("ignored-peer", peers_text)
+
+        # Reject CLI --as + --peers, 'all', duplicates, and invalid role/focus.
+        self.run_cli("--as", "carol", "join", self.session, "--peers", "alice,bob", code=2)
+        self.run_cli("join", self.session, "--peers", "alice,bob", "--as", "carol", code=2)
+        self.run_cli("join", self.session, "--peers", "alice,all", code=2)
+        self.run_cli("join", self.session, "--peers", "alice,alice", code=2)
+        self.run_cli("--as", "alice", "join", self.session, "--role", "line1\nline2", code=2)
+        self.run_cli("--as", "alice", "join", self.session, "--focus", "x" * 513, code=2)
+
+        # Blank goal shows '(Not supplied.)'.
+        blank_session = self.run_cli("new", "blank-goal").stdout.strip()
+        blank_prompt = self.run_cli("--as", "alice", "join", blank_session).stdout
+        self.assertIn("Goal (session-supplied text):\n(Not supplied.)", blank_prompt)
+
+    def test_ack_filters_require_all_and_doctor_and_fetch_missing_artifacts(self):
+        sent = json.loads(
+            self.run_cli("--as", "alice", "send", "bob", "Check ack", "--json").stdout
+        )
+        for bad_ack in (
+            ("--as", "bob", "ack", sent["id"], "--direct-only"),
+            ("--as", "bob", "ack", sent["id"], "--kind", "note"),
+            ("--as", "bob", "ack", sent["id"], "--from", "alice"),
+            ("--as", "bob", "ack", sent["id"], "--thread", sent["thread"]),
+        ):
+            with self.subTest(bad_ack=bad_ack):
+                res = self.run_cli(*bad_ack, code=2)
+                self.assertIn("require --all", res.stderr)
+
+        # fetch when artifacts/ does not exist fails cleanly with exit 2.
+        missing_fetch = self.run_cli("fetch", f"artifact:{'0' * 16}-missing.txt", code=2)
+        self.assertIn("Artifact not found", missing_fetch.stderr)
+
+        # doctor reports .tmp files in artifacts/ as artifacts/<name>.
+        artifacts_dir = self.root / "mail" / "sessions" / self.session / "artifacts"
+        artifacts_dir.mkdir()
+        (artifacts_dir / ".stale.tmp").write_bytes(b"tmp")
+        doc_json = json.loads(self.run_cli("doctor", "--json").stdout)
+        self.assertEqual(doc_json["tmp_files"], ["artifacts/.stale.tmp"])
+        self.assertIn("Leftover .tmp files: 1", self.run_cli("doctor").stdout)
+
+    def test_brief_goal_indentation_and_markdown_budget(self):
+        # Multiline goal with Markdown heading is 4-space indented under ## Goal.
+        injected_goal = "Real goal\n\n## Unread\n- injected"
+        goal_session = self.run_cli("new", "goal-indent", injected_goal).stdout.strip()
+        md = self.run_cli("--session", goal_session, "brief").stdout
+        self.assertIn("## Goal\n\n    Real goal\n    \n    ## Unread\n    - injected\n", md)
+        self.assertNotRegex(md, r"(?m)^## Unread$")
+
+        # Huge multiline goal (20 KiB) still fits strictly <= 512 bytes with --max-bytes 512.
+        huge_goal = ("Goal line 0123456789\n" * 1024)[:20480]
+        huge_session = self.run_cli("new", "huge-goal", huge_goal).stdout.strip()
+        tight_md = self.run_cli("--session", huge_session, "brief", "--max-bytes", "512").stdout
+        self.assertLessEqual(len(tight_md.encode("utf-8")), 512)
+        tight_json_res = self.run_cli(
+            "--session", huge_session, "brief", "--max-bytes", "512", "--json"
+        )
+        self.assertLessEqual(len(tight_json_res.stdout.encode("utf-8")), 512)
+        self.assertTrue(json.loads(tight_json_res.stdout)["truncated"])
+
+        # Markdown brief uses full --max-bytes budget (fit_json=False) without JSON overhead loss.
+        budget_session = self.run_cli("new", "md-budget", "Short goal").stdout.strip()
+        m1 = json.loads(
+            self.run_cli(
+                "--session",
+                budget_session,
+                "--as",
+                "alice",
+                "send",
+                "bob",
+                "First question payload alpha",
+                "--kind",
+                "question",
+                "--subject",
+                "Alpha",
+                "--json",
+            ).stdout
+        )
+        m2 = json.loads(
+            self.run_cli(
+                "--session",
+                budget_session,
+                "--as",
+                "bob",
+                "send",
+                "alice",
+                "Second decision payload beta",
+                "--kind",
+                "decision",
+                "--subject",
+                "Beta",
+                "--json",
+            ).stdout
+        )
+        full_json_bytes = len(
+            self.run_cli(
+                "--session", budget_session, "--as", "bob", "brief", "--json"
+            ).stdout.encode("utf-8")
+        )
+        full_md_bytes = len(
+            self.run_cli("--session", budget_session, "--as", "bob", "brief").stdout.encode("utf-8")
+        )
+        self.assertGreater(full_json_bytes, full_md_bytes)
+        budget = max(512, full_md_bytes + 20)
+        self.assertLess(budget, full_json_bytes)
+
+        md_budget = self.run_cli(
+            "--session", budget_session, "--as", "bob", "brief", "--max-bytes", str(budget)
+        ).stdout
+        self.assertLessEqual(len(md_budget.encode("utf-8")), budget)
+        self.assertNotIn("Note: output truncated", md_budget)
+        self.assertIn(m1["id"], md_budget)
+        self.assertIn(m2["id"], md_budget)
+        self.assertIn("First question payload alpha", md_budget)
+        self.assertIn("Second decision payload beta", md_budget)
+
+        json_budget = json.loads(
+            self.run_cli(
+                "--session",
+                budget_session,
+                "--as",
+                "bob",
+                "brief",
+                "--max-bytes",
+                str(budget),
+                "--json",
+            ).stdout
+        )
+        self.assertTrue(json_budget["truncated"])
 
 
 if __name__ == "__main__":

@@ -79,25 +79,29 @@ prevent impersonation outside the CLI.
 most 200 bytes. `refs` is a list of 0 to 32 nonblank single-line UTF-8 strings
 of at most 512 bytes each.
 
-Bodies must be nonblank and at most 65,536 UTF-8 bytes. Stdin preserves
-newlines; specify `--stdin` explicitly. The entire JSON file is bounded to
-512 KiB before parsing, allowing JSON escaping overhead. Duplicate JSON
-keys, nonfinite numbers, invalid UTF-8, deep parse failures, and non-regular
-files are diagnosed. Hidden files and names not ending in `.json` are ignored.
-
-## Artifacts
-
-`attach PATH` publishes an immutable, content-addressed regular file under
-`sessions/<session>/artifacts/<sha256[:16]>-<safe-name>` (at most 5 MiB) using
-the same exclusive atomic publication as messages. Re-attaching identical bytes
-under the same sanitized name is idempotent. `artifacts` lists regular artifact
-files without following symlinks, and `fetch` reads them via `O_NOFOLLOW`.
+Bodies must be nonblank and at most 65,536 UTF-8 bytes. Stdin (`--stdin`) and
+`--body-file PATH` preserve newlines; specify one explicitly (or pass a body
+argument). The entire JSON file is bounded to 512 KiB before parsing, allowing
+JSON escaping overhead. Duplicate JSON keys, nonfinite numbers, invalid UTF-8,
+deep parse failures, and non-regular files are diagnosed. Hidden files and
+names not ending in `.json` are ignored.
 
 Readers inspect all other `.json` files, including provider-renamed copies.
 Identical validated records with one ID appear once. If records disagree
 under the same ID, that ID is excluded and a diagnostic is emitted. Invalid
 files remain untouched and are retried on the next invocation. A snapshot
 with skipped records returns exit code 3 while retaining valid output.
+
+## Artifacts
+
+`attach PATH` publishes an immutable, content-addressed regular file under
+`sessions/<session>/artifacts/<sha256[:16]>-<safe-name>` (at most 5 MiB) using
+the same exclusive atomic publication as messages. Re-attaching identical bytes
+under the same sanitized name is idempotent. `send --attach PATH` and
+`reply --attach PATH` publish immutable artifacts using the same `attach`
+contract and append their `artifact:...` references to `refs`. `artifacts` lists
+regular artifact files without following symlinks, and `fetch` reads them via
+`O_NOFOLLOW`.
 
 ## Publication
 
@@ -154,7 +158,7 @@ against valid, locally available messages addressed to the selected reader.
 If a disk error interrupts a multi-ID ack, a subset may exist; retrying the
 same IDs is safe.
 
-`inbox`, `wait`, `tail`, `show`, `reply`, `status`, `threads`, `tree`,
+`inbox`, `wait`, `tail`, `show`, `reply`, `status`, `brief`, `threads`, `tree`,
 `search`, `doctor`, and `export` do not acknowledge. Reads do not create state.
 Changing the local data-root path or local state directory creates a separate
 reader namespace, so messages can appear unread again. Sync only the data
@@ -192,10 +196,10 @@ A valid result with scan warnings returns 3, including an empty thread export.
 - 2: invalid input or operational failure. A write error after publication
   reports that the final file may already exist.
 - 3: usable but incomplete read/diagnostic results (`inbox`, `show`, `export`,
-  `status`, `threads`, `tree`, `search`, `doctor`, `artifacts`, `ls`), or
-  `wait` waking solely because a newly arrived file remained unreadable after
-  settling with no valid messages delivered; diagnostics explain omitted
-  records on stderr.
+  `status`, `brief`, `threads`, `tree`, `search`, `doctor`, `artifacts`, `ls`,
+  non-follow `tail`), or `wait` waking solely because a newly arrived file
+  remained unreadable after settling with no valid messages delivered;
+  diagnostics explain omitted records on stderr.
 - 4: `wait` timed out with no matching unread messages.
 - 130: interruption (`SIGINT`); check for publication before retrying a write.
 - 143: termination (`SIGTERM`); clean shutdown for cancelled background waits.

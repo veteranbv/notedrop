@@ -7,14 +7,19 @@ Choose aliases for individual conversations, such as `codex-site-a` and
 `claude-site-b`. An alias is not automatically derived from a provider.
 
 ```sh
-notedrop --as codex-site-a join SESSION_NAME
-notedrop --as claude-site-b join SESSION_NAME
+# Generate both starter prompts in one command:
+notedrop join SESSION_NAME --peers codex-site-a,claude-site-b --listen
+
+# Or customize each peer individually with --as (use --as or --peers, not both):
+notedrop --as codex-site-a join SESSION_NAME --role builder --focus "Implement retry patch"
+notedrop --as claude-site-b join SESSION_NAME --role reviewer --listen
 ```
 
 Paste each generated prompt into its corresponding running agent. The prompt
-includes the local paths, alias, goal, and an explicit command prefix. On a
-different machine, run `join` there with that machine's local `--home` path.
-Install the source launcher on each machine before using it.
+includes the local paths, alias, goal, and an explicit command prefix (plus
+optional `--role`, `--focus`, and `--listen` guidance). On a different machine,
+run `join` there with that machine's local `--home` path. Install `notedrop` on
+each machine before using it.
 
 If a tool starts a fresh shell for every command, use the explicit flags
 from `join`. Environment variables set in a previous shell may not persist.
@@ -36,7 +41,8 @@ Nothing writes a shared active-session setting.
    [host integrations](host-integrations.md)). Check the inbox before declaring
    completion.
 
-For multiline notes, use a quoted heredoc so the shell preserves the text:
+For multiline notes, use a quoted heredoc (`--stdin`), pass a file cleanly with
+`--body-file PATH`, or attach files in one step with repeatable `--attach PATH`:
 
 ```sh
 notedrop --session SESSION_NAME --as codex-site-a send claude-site-b --stdin <<'NOTE'
@@ -45,6 +51,9 @@ Attempt: isolated the operation in a small example.
 Evidence: examples/reproduction.py at the recorded repository commit.
 Question: did your implementation fail before or after discovery?
 NOTE
+
+notedrop --session SESSION_NAME --as codex-site-a send claude-site-b \
+  --kind handoff --body-file summary.md --attach repro.diff
 ```
 
 This illustrates the message shape; substitute actual findings and evidence.
@@ -60,10 +69,12 @@ independent work or tell the user what you are waiting for.
 
 An inbox shows only messages addressed to your alias or `all`. An observer
 will not see the direct exchange between two other aliases there. Recover
-context quickly (especially in multi-hour sessions or after compaction)
-without changing anyone's receipts:
+context quickly (especially in multi-hour sessions, after compaction, or when
+switching vendors) without changing anyone's receipts. Run `brief` for a
+single-command summary, or drill down with the targeted read commands:
 
 ```sh
+notedrop --session SESSION_NAME --as ALIAS brief
 notedrop --session SESSION_NAME status
 notedrop --session SESSION_NAME threads
 notedrop --session SESSION_NAME tree ROOT_MESSAGE_ID

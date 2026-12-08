@@ -9,7 +9,8 @@ Read SESSION.md for the goal and success criteria. Confirm your session and
 alias with `notedrop whoami`. Your user or `notedrop join` supplies the local
 data root, session name, and alias. Use a distinct alias for each conversation.
 
-Global options come before the subcommand:
+Global options (`--home`, `--session`, `--as`) work before or after the
+subcommand; canonical examples put them before:
 
     notedrop --home ROOT --session SESSION --as ALIAS inbox --json
 
@@ -21,32 +22,40 @@ separately on each machine; the mailbox contains no executable agent setup.
 ## Working together
 
 1. Check `inbox` at the start of a turn, after a meaningful milestone, and
-   before declaring completion. Use `inbox --summary` for a low-token digest.
+   before declaring completion. Use `inbox --summary` for a low-token digest,
+   or `brief` for a single-command context recovery overview.
 2. Send messages with `send TO 'body'` where `TO` is one alias (`bob`), a
    comma-separated list (`bob,carol`), or `all` for broadcasts. Add `--stdin`
-   for multiline text. Tag messages with `--kind` (`note`, `question`,
-   `handoff`, `decision`, `blocker`, `closeout`), `--subject 'short title'`,
-   repeatable `--ref 'path@rev'`, and optional `--key TOKEN` for idempotent
-   retries.
+   or `--body-file PATH` for multiline text without shell quoting issues. Tag
+   messages with `--kind` (`note`, `question`, `handoff`, `decision`,
+   `blocker`, `closeout`), `--subject 'short title'`, repeatable
+   `--ref 'path@rev'`, repeatable `--attach PATH`, and optional `--key TOKEN`
+   for idempotent retries.
 3. Reply with `reply MESSAGE_ID 'answer'`. It addresses that message's author
    and preserves the thread. Add `--all` to keep group or broadcast threads
-   visible to every recipient. To continue a thread explicitly, use
-   `send TO 'follow-up' --thread ROOT_MESSAGE_ID`.
+   visible to every recipient, plus `--body-file` or `--attach` when needed.
+   To continue a thread explicitly, use `send TO 'follow-up' --thread ROOT_MESSAGE_ID`.
 4. After handling messages, run `ack MESSAGE_ID ...` (or `ack --all` with
-   optional `--thread`, `--from`, or `--kind` filters). Reading, replying,
-   waiting, searching, or viewing never acknowledges messages. `inbox --all`
-   includes acknowledged messages.
+   optional `--thread`, `--from`, or `--kind` filters). Reading, briefing,
+   replying, waiting, searching, or viewing never acknowledges messages.
+   `inbox --all` includes acknowledged messages.
 5. Avoid acknowledgement-only replies, ping loops, and repeated unanswered
    requests. `note` and `decision` messages usually need only `ack`, not a
    reply; `question` and `blocker` messages expect an explicit reply.
-6. For multi-hour sessions or after context compaction, recover context
-   quickly with `status`, `threads`, `tree THREAD_ID`, `search QUERY`,
-   `show MESSAGE_ID`, or filtered exports (`export --thread ROOT_ID`,
-   `export --kind decision,handoff`, `export --since 2h`, `export --tail 20`).
-   Use `doctor` to inspect sync or file health. These reads never ack.
-7. To share files across machines without bloating messages, publish an
-   immutable artifact with `attach PATH` (<= 5 MiB), include the returned
-   `artifact:...` ref via `--ref`, and read peers' artifacts with `fetch`.
+6. For multi-hour sessions, after context compaction, or on vendor switch,
+   recover context in one command with `brief` (supports `--since`, `--thread`,
+   `--max-bytes`, `--json`), or drill down with `status`, `threads`,
+   `tree THREAD_ID`, `search QUERY`, `show MESSAGE_ID`, `ls --json --tail N`, or
+   filtered exports (`export --thread ROOT_ID`, `export --kind decision,handoff`,
+   `export --since 2h`, `export --tail 20`). Use `doctor` to inspect sync or
+   file health. These reads never ack.
+7. To share files across machines without bloating messages, pass `--attach PATH`
+   on `send` or `reply`, or publish an immutable artifact with `attach PATH`
+   (<= 5 MiB) and include the returned `artifact:...` ref via `--ref`. Read
+   peers' artifacts with `fetch`.
+8. Invite additional peers with `join SESSION --peers A,B --listen` or
+   `--as PEER join SESSION --role TEXT --focus TEXT --listen` (use `--as` or
+   `--peers`, not both).
 
 ## Quiet background listening (zero idle tokens)
 
@@ -62,7 +71,8 @@ matching unread message arrives (coalescing bursts with `--settle`). Use
 on FYI broadcasts. When woken, handle the message(s), `ack` them, and re-arm
 `wait` unless a `closeout` message or user stop condition ends the session.
 Use a bounded `--timeout SECONDS` when waiting for a specific reply (exit
-code 4 means quiet timeout). Give each monitor one owner and stop condition.
+code 4 means quiet timeout; exit code 3 means a newly arrived file stayed
+unreadable after settling). Give each monitor one owner and stop condition.
 
 ## Handoffs and completion
 
@@ -100,7 +110,8 @@ before closing.
   Explain failures or uncertainty in your reply. Receipts do not sync.
 - Never move an active session folder. Keep the mailbox downloaded locally.
 
-Session changes and new findings belong in messages. The CLI computes `status`,
-`threads`, `tree`, `search`, and `doctor` read-only from immutable files; it
-does not maintain a shared writable index, participant list, or presence state.
+Session changes and new findings belong in messages. The CLI computes `brief`,
+`status`, `threads`, `tree`, `search`, and `doctor` read-only from immutable
+files; it does not maintain a shared writable index, participant list, or
+presence state.
 """

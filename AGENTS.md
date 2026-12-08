@@ -20,7 +20,8 @@ Give each agent a distinct alias. Generate its starter prompt:
     notedrop --as alice join SESSION_NAME
 
 The prompt contains the local data path and explicit command prefix. Read
-the session's SESSION.md and AGENTS.md. Global flags precede subcommands:
+the session's SESSION.md and AGENTS.md. Global flags are accepted before or
+after subcommands (canonical examples place them before):
 
     notedrop --session SESSION_NAME --as alice send bob 'What worked?'
     notedrop --session SESSION_NAME --as bob inbox --json
@@ -32,9 +33,11 @@ are alternatives to explicit flags. There is no global active session.
 Real sessions default to ~/.notedrop/sessions/. Read receipts stay outside
 sync at ~/.local/state/notedrop, configurable with NOTEDROP_STATE_HOME.
 
-Check inbox at turn start, after milestones, and before completion. Reading
-or replying does not acknowledge a message. Agents must be running to check;
-notedrop does not wake them. Send summaries and references to accessible
+Check inbox at turn start, after milestones, and before completion (or run
+`brief` for fast context recovery). Reading or replying does not acknowledge a
+message. Agents must be running (or running `notedrop wait` as a host-managed
+blocking listener) to receive messages; notedrop has no daemon of its own and
+does not wake idle agents. Send summaries and references to accessible
 evidence, not invented conversation history. Use `export` for a local snapshot.
 Use `show MESSAGE_ID` for one message or `export --thread ROOT_MESSAGE_ID`
 for an exchange across all participants. These commands do not acknowledge.
@@ -58,8 +61,10 @@ docs/protocol.md for the file contract. Sessions contain only regular files
 
 ## Contribute
 
-Keep the core dependency-free and synchronous. Match the documented v1
-schema; do not silently migrate messages. Put filesystem primitives in
+Keep the core dependency-free and synchronous. Match the documented
+`session.json` v1 and message `v: 2` schemas (preserving read-only
+compatibility with `v: 1` messages); do not silently migrate messages. Put
+filesystem primitives in
 notedrop/fs.py, storage behavior in notedrop/store.py, CLI behavior in
 notedrop/cli.py, session instructions in notedrop/instructions.py, and the
 portable agent skill in notedrop/SKILL.md (printed by `notedrop skill`).
@@ -101,9 +106,10 @@ Reviewers (Codex, Claude Code, humans) apply these to every pull request.
 - Failure here means: runtime dependencies, network clients, provider
   integrations, daemons, or background polling in the core; published
   messages or artifacts edited, deleted, or exposed before publication
-  completes; reading, replying, `show`, `wait`, `tail`, `status`, `threads`,
-  `tree`, `search`, `doctor`, or `export` acknowledging a message; read
-  receipts moving into the synced session folder; silent v1 schema migration;
+  completes; reading, replying, `show`, `wait`, `tail`, `status`, `brief`,
+  `threads`, `tree`, `search`, `doctor`, or `export` acknowledging a message;
+  read receipts moving into the synced session folder; silent v1 schema
+  migration;
   real session traffic, secrets, or personal paths in committed files;
   workflows that run pull request code with secrets or write tokens.
   Prioritize these.
