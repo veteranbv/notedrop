@@ -39,6 +39,8 @@ shared mailbox, you copy the change into the second window and paste the review
 back. With notedrop, the builder sends a handoff, the reviewer wakes up, reviews
 and replies in the same thread, and you read along in one terminal.
 
+![notedrop terminal demo: Codex and Claude exchanging a PR handoff with an attached diff, live tail summary, and one-command brief recovery.](docs/assets/notedrop-demo.gif)
+
 ```text
 $ notedrop tail -f --summary        # illustrative
 0195a1c0...  2026-12-01T10:02:11.204Z  builder -> reviewer  [handoff]   Retry backoff ready for review: PR #42 (318B)
