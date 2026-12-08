@@ -96,3 +96,20 @@ GitHub settings, separately from these workflow files. Fork maintainers must
 choose their own required checks and configure Codex if retaining this gate.
 The current authorization policy uses the repository owner's login; an
 organization-owned fork needs an explicit trusted-maintainer policy.
+
+## Publishing releases
+
+`.github/workflows/release.yml` runs on published GitHub Releases (`release:
+[published]`) and uses PyPI OIDC Trusted Publishing so no long-lived API token
+is stored in repository secrets:
+
+- The `build` job runs with read-only `contents: read` permission, verifies that
+  the release tag matches `v<notedrop.__version__>`, runs the full unit test
+  suite, builds the sdist and wheel with `uv build`, confirms `notedrop/SKILL.md`
+  is packaged in the wheel, and uploads `dist/`.
+- The `publish` job runs in the `pypi` GitHub Environment with only
+  `id-token: write`, downloads the built `dist/` artifact, and publishes it via
+  pinned `pypa/gh-action-pypi-publish`.
+
+All actions in `release.yml` are pinned to full 40-character commit SHAs and
+checked by `check_workflow_pinning.py`, `zizmor`, and `actionlint`.

@@ -10,6 +10,7 @@ for accessibility.
 | [Icon](assets/notedrop-icon.png) | 1254 × 1254 | Project avatar |
 | [Banner](assets/notedrop-banner.png) | 2172 × 724 | README header |
 | [Social card](assets/notedrop-social.png) | 1774 × 887 | Link previews |
+| [Terminal demo](assets/notedrop-demo.gif) | 1220 × 640 | README walkthrough (recorded via `vhs docs/assets/demo.tape`) |
 
 ## Palette
 
