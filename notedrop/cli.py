@@ -52,8 +52,44 @@ class _GlobalOption(argparse.Action):
 class _NotedropParser(argparse.ArgumentParser):
     """Merge post-subcommand global options while rejecting conflicts with pre-subcommand ones."""
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._cmd_parsers = {}
+        self._prefix_parser = argparse.ArgumentParser(prog=self.prog, add_help=False)
+        _add_global_options(self._prefix_parser, subparser=False)
+
+    def _split_subcommand(self, argv):
+        """Find the subcommand index after root global options (Python 3.11 `--` compat)."""
+        i = 0
+        while i < len(argv):
+            tok = argv[i]
+            if tok in ("-h", "--help", "--version", "--"):
+                return None
+            if tok in ("--home", "--session", "--as"):
+                if i + 1 >= len(argv):
+                    return None
+                i += 2
+                continue
+            if tok.startswith(("--home=", "--session=", "--as=")):
+                i += 1
+                continue
+            if tok in self._cmd_parsers:
+                return i, tok
+            return None
+        return None
+
     def parse_args(self, args=None, namespace=None):
-        parsed = super().parse_args(args, namespace)
+        argv = list(sys.argv[1:]) if args is None else list(args)
+        split = self._split_subcommand(argv)
+        if split is not None:
+            cmd_idx, cmd_name = split
+            prefix_ns = self._prefix_parser.parse_args(argv[:cmd_idx], namespace)
+            parsed = self._cmd_parsers[cmd_name].parse_intermixed_args(
+                argv[cmd_idx + 1 :], prefix_ns
+            )
+            parsed.command = cmd_name
+        else:
+            parsed = super().parse_args(argv, namespace)
         for flag, dest in (("--home", "home"), ("--session", "session"), ("--as", "alias")):
             sub_attr = f"_sub_{dest}"
             if hasattr(parsed, sub_attr):
@@ -75,12 +111,26 @@ def _add_global_options(target, *, subparser=False):
         common["default"] = None
         home_dest, session_dest, alias_dest = "home", "session", "alias"
     target.add_argument(
-        "--home", dest=home_dest, help="data root (or NOTEDROP_HOME; default ~/.notedrop)", **common
+        "--home",
+        dest=home_dest,
+        metavar="HOME",
+        help="data root (or NOTEDROP_HOME; default ~/.notedrop)",
+        **common,
     )
     target.add_argument(
-        "--session", dest=session_dest, help="session name (or NOTEDROP_SESSION)", **common
+        "--session",
+        dest=session_dest,
+        metavar="SESSION",
+        help="session name (or NOTEDROP_SESSION)",
+        **common,
     )
-    target.add_argument("--as", dest=alias_dest, help="your alias (or NOTEDROP_ALIAS)", **common)
+    target.add_argument(
+        "--as",
+        dest=alias_dest,
+        metavar="ALIAS",
+        help="your alias (or NOTEDROP_ALIAS)",
+        **common,
+    )
 
 
 def parser():
@@ -96,11 +146,14 @@ def parser():
     )
     result.add_argument("--version", action="version", version=f"notedrop {__version__}")
     _add_global_options(result, subparser=False)
-    commands = result.add_subparsers(dest="command", required=True)
+    commands = result.add_subparsers(
+        dest="command", required=True, parser_class=argparse.ArgumentParser
+    )
 
     def add_cmd(name, **kwargs):
         sub = commands.add_parser(name, **kwargs)
         _add_global_options(sub, subparser=True)
+        result._cmd_parsers[name] = sub
         return sub
 
     new = add_cmd("new", help="create a session and print its name")
