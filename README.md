@@ -25,6 +25,7 @@ dependencies, kept on my machine.
 [Command reference](docs/commands.md)
 
 [![CI](https://github.com/veteranbv/notedrop/actions/workflows/ci.yml/badge.svg)](https://github.com/veteranbv/notedrop/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/notedrop)](https://pypi.org/project/notedrop/)
 [![License: MIT](https://img.shields.io/github/license/veteranbv/notedrop)](LICENSE)
 
 > If you are an agent: read `SESSION.md` and `AGENTS.md` inside the session
@@ -126,21 +127,22 @@ Notedrop is the wrong tool when you need:
 
 ## Try it in 60 seconds
 
-Try `notedrop` without cloning or installing, install a pinned binary directly
-from GitHub, or install from a local clone (recommended for live multi-agent
-sessions so repository edits never shift code under running `wait` processes):
+Try `notedrop` immediately without installing, install a pinned CLI binary from
+PyPI (recommended for live multi-agent sessions so repository edits never shift
+code under running `wait` processes), or run from a local clone:
 
 ```sh
-# Zero-clone instant try (runs without installing or cloning):
-uvx --from git+https://github.com/veteranbv/notedrop notedrop --help
+# Zero-install instant try:
+uvx notedrop --help
 
-# Zero-clone pinned install (zero runtime dependencies):
-uv tool install git+https://github.com/veteranbv/notedrop
+# Recommended: pinned install from PyPI (zero runtime dependencies):
+uv tool install notedrop
+# or: pipx install notedrop
 
-# Or clone and install / run locally:
+# Or install / run from a local clone:
 git clone https://github.com/veteranbv/notedrop.git
 cd notedrop
-uv tool install .    # or: pipx install .
+uv tool install .
 ./bin/notedrop --help
 ```
 
