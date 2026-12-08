@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from notedrop.instructions import AGENT_GUIDE
-from notedrop.store import BODY_LIMIT, Error, Store
+from notedrop.store import BODY_LIMIT, REF_LIMIT_COUNT, Error, Store
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -834,6 +834,235 @@ class MailboxTest(unittest.TestCase):
         self.assertFalse(timed_out)
         self.assertIsNotNone(valid_msg)
         self.assertEqual([m["id"] for m in snap.messages], [valid_msg["id"]])
+
+    def test_brief_scoping_no_ack_and_tight_max_bytes(self):
+        with patch("notedrop.store.time.time_ns", return_value=1_700_000_000_000 * 1_000_000):
+            q1 = self.send(
+                "こんにちは世界🚀" * 100,
+                sender="alice",
+                to="bob",
+                kind="question",
+                subject="Multibyte question",
+            )
+        with patch("notedrop.store.time.time_ns", return_value=1_700_000_100_000 * 1_000_000):
+            d1 = self.send(
+                "Decision body",
+                sender="alice",
+                to="bob",
+                kind="decision",
+                subject="Old decision",
+            )
+        with patch("notedrop.store.time.time_ns", return_value=1_700_000_200_000 * 1_000_000):
+            h1, _ = self.store.reply(
+                self.session,
+                "bob",
+                q1["id"],
+                "Handoff reply",
+                kind="handoff",
+                subject="Handoff",
+            )
+        src = self.root / "spec.txt"
+        src.write_text("spec content", encoding="utf-8")
+        self.store.attach(self.session, src)
+
+        no_reader, warnings = self.store.brief(self.session)
+        self.assertEqual(warnings, [])
+        self.assertIsNone(no_reader["unread"])
+        self.assertIsNone(no_reader["unread_count"])
+        self.assertEqual(no_reader["message_count"], 3)
+        self.assertEqual(no_reader["artifact_count"], 1)
+
+        with_reader, warnings = self.store.brief(self.session, reader="bob")
+        self.assertEqual(warnings, [])
+        self.assertEqual(with_reader["unread_count"], 2)
+        self.assertEqual([m["id"] for m in with_reader["unread"]], [q1["id"], d1["id"]])
+        self.assertFalse(self.store.state_home.exists())
+
+        scoped_thread, _ = self.store.brief(self.session, reader="bob", thread=q1["thread"])
+        self.assertEqual(scoped_thread["message_count"], 2)
+        self.assertEqual(scoped_thread["thread_count"], 1)
+        self.assertEqual([m["id"] for m in scoped_thread["unread"]], [q1["id"]])
+        self.assertEqual([m["id"] for m in scoped_thread["recent_highlights"]], [h1["id"]])
+
+        scoped_since, _ = self.store.brief(self.session, since_ms=1_700_000_150_000)
+        self.assertEqual([m["id"] for m in scoped_since["recent_highlights"]], [h1["id"]])
+        self.assertEqual([t["thread"] for t in scoped_since["threads"]], [q1["thread"]])
+
+        tight, _ = self.store.brief(self.session, reader="bob", max_bytes=512)
+        self.assertTrue(tight["truncated"])
+        encoded = json.dumps(tight, ensure_ascii=False).encode("utf-8") + b"\n"
+        self.assertLessEqual(len(encoded), 512)
+        encoded.decode("utf-8")
+
+        for bad_max in (511, 100, 0, -1, True):
+            with self.subTest(max_bytes=bad_max), self.assertRaises(Error):
+                self.store.brief(self.session, max_bytes=bad_max)
+
+    def test_send_and_reply_attachments_idempotency_and_no_orphans(self):
+        file_a = self.root / "alpha.txt"
+        file_b = self.root / "beta.bin"
+        file_a.write_bytes(b"alpha-content\n")
+        file_b.write_bytes(b"\x00\x01\x02beta")
+
+        sent = self.send(
+            "With attachments",
+            sender="alice",
+            to="bob",
+            refs=["src/app.py@v1"],
+            attachments=[file_a, file_b],
+            key="attach-key-1",
+        )
+        artifacts_dir = self.path / "artifacts"
+        self.assertEqual(len(sent["refs"]), 3)
+        self.assertEqual(len(list(artifacts_dir.iterdir())), 2)
+        self.assertEqual(
+            self.store.fetch_artifact(self.session, sent["refs"][1]), b"alpha-content\n"
+        )
+        self.assertEqual(
+            self.store.fetch_artifact(self.session, sent["refs"][2]), b"\x00\x01\x02beta"
+        )
+
+        # Idempotent retry with identical attachment returns same message and writes no duplicates.
+        retry = self.send(
+            "With attachments",
+            sender="alice",
+            to="bob",
+            refs=["src/app.py@v1"],
+            attachments=[file_a, file_b],
+            key="attach-key-1",
+        )
+        self.assertEqual(retry, sent)
+        self.assertEqual(len(list(artifacts_dir.iterdir())), 2)
+
+        # Duplicate content across reply deduplicates stored artifact file.
+        copy_a = self.root / "alpha-copy" / "alpha.txt"
+        copy_a.parent.mkdir()
+        copy_a.write_bytes(b"alpha-content\n")
+        reply, _ = self.store.reply(
+            self.session,
+            "bob",
+            sent["id"],
+            "Reply with same file",
+            attachments=[copy_a],
+            key="reply-attach-1",
+        )
+        self.assertEqual(reply["refs"], [sent["refs"][1]])
+        self.assertEqual(len(list(artifacts_dir.iterdir())), 2)
+
+        # Key conflict with modified attachment leaves zero new orphan artifacts.
+        modified = self.root / "modified.txt"
+        modified.write_bytes(b"changed-content\n")
+        before_artifacts = {p.name for p in artifacts_dir.iterdir()}
+        with self.assertRaisesRegex(Error, "Idempotency key"):
+            self.send(
+                "With attachments",
+                sender="alice",
+                to="bob",
+                refs=["src/app.py@v1"],
+                attachments=[modified, file_b],
+                key="attach-key-1",
+            )
+        self.assertEqual({p.name for p in artifacts_dir.iterdir()}, before_artifacts)
+
+        # Failing 2nd attachment leaves zero orphan artifacts for the 1st attachment.
+        fresh_first = self.root / "fresh-first.txt"
+        fresh_first.write_bytes(b"brand-new-first-payload")
+        missing = self.root / "does-not-exist.txt"
+        with self.assertRaises(Error):
+            self.send("Fail second", attachments=[fresh_first, missing])
+        self.assertEqual({p.name for p in artifacts_dir.iterdir()}, before_artifacts)
+
+        # FIFO attachment rejects without blocking and writes no artifact.
+        fifo = self.root / "pipe.dat"
+        os.mkfifo(fifo)
+        with self.assertRaisesRegex(Error, "regular file"):
+            self.send("Fail fifo", attachments=[fresh_first, fifo])
+        self.assertEqual({p.name for p in artifacts_dir.iterdir()}, before_artifacts)
+
+        # REF_LIMIT_COUNT overflow rejects before writing any artifact.
+        refs = [f"doc/{i}@1" for i in range(REF_LIMIT_COUNT)]
+        with self.assertRaisesRegex(Error, f"At most {REF_LIMIT_COUNT} refs"):
+            self.send("Too many refs", refs=refs, attachments=[fresh_first])
+        self.assertEqual({p.name for p in artifacts_dir.iterdir()}, before_artifacts)
+
+    def test_sessions_sorted_by_created_even_with_same_minute_names(self):
+        with patch("notedrop.store.datetime") as mock_dt:
+            mock_dt.now.return_value.__format__ = lambda _self, _fmt: "20260101-1200"
+            with patch("notedrop.store.time.time_ns", return_value=2_000_000_000_000 * 1_000_000):
+                zeta = self.store.new("zeta", "Created later")
+            with patch("notedrop.store.time.time_ns", return_value=1_000_000_000_000 * 1_000_000):
+                alpha = self.store.new("alpha", "Created earlier")
+        records, warnings = self.store.sessions()
+        self.assertEqual(warnings, [])
+        names = [r["name"] for r in records]
+        self.assertLess(names.index(alpha), names.index(zeta))
+
+    def test_doctor_reports_artifact_tmp_files_and_missing_artifacts_fetch(self):
+        with self.assertRaisesRegex(Error, "Artifact not found"):
+            self.store.fetch_artifact(self.session, f"{'0' * 16}-missing.txt")
+        artifacts_dir = self.path / "artifacts"
+        artifacts_dir.mkdir()
+        (artifacts_dir / ".pending.tmp").write_bytes(b"partial")
+        report = self.store.doctor(session=self.session, reader="bob")
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["tmp_files"], ["artifacts/.pending.tmp"])
+
+    def test_new_rejects_surrogate_goal_without_creating_session(self):
+        before = set(os.listdir(self.store.home / "sessions"))
+        with self.assertRaisesRegex(Error, "valid UTF-8"):
+            self.store.new("surrogate-goal", "\ud800")
+        self.assertEqual(set(os.listdir(self.store.home / "sessions")), before)
+
+    def test_single_scan_for_status_doctor_brief_and_reply_with_key(self):
+        msg = self.send("Question", sender="alice", to="bob", kind="question")
+        with patch.object(self.store, "scan", wraps=self.store.scan) as scan_mock:
+            self.store.status(self.session, reader="bob")
+            self.assertEqual(scan_mock.call_count, 1)
+
+            scan_mock.reset_mock()
+            self.store.doctor(session=self.session, reader="bob")
+            self.assertEqual(scan_mock.call_count, 1)
+
+            scan_mock.reset_mock()
+            self.store.brief(self.session, reader="bob")
+            self.assertEqual(scan_mock.call_count, 1)
+
+            scan_mock.reset_mock()
+            r1, _ = self.store.reply(self.session, "bob", msg["id"], "Reply once", key="rep-1")
+            self.assertEqual(scan_mock.call_count, 1)
+
+            scan_mock.reset_mock()
+            r2, _ = self.store.reply(self.session, "bob", msg["id"], "Reply once", key="rep-1")
+            self.assertEqual(scan_mock.call_count, 1)
+            self.assertEqual(r1, r2)
+
+    def test_inbox_and_search_tail_and_since(self):
+        with patch("notedrop.store.time.time_ns", return_value=1_700_000_000_000 * 1_000_000):
+            m1 = self.send("match one", sender="alice", to="bob")
+        with patch("notedrop.store.time.time_ns", return_value=1_700_000_100_000 * 1_000_000):
+            m2 = self.send("match two", sender="alice", to="bob")
+        with patch("notedrop.store.time.time_ns", return_value=1_700_000_200_000 * 1_000_000):
+            m3 = self.send("match three", sender="alice", to="bob")
+
+        self.store.ack(self.session, "bob", [m3["id"]])
+        self.assertEqual(
+            [m["id"] for m in self.store.inbox(self.session, "bob").messages],
+            [m1["id"], m2["id"]],
+        )
+        # Tail applies after unread filtering, so tail=1 returns m2, not empty.
+        unread_tail = self.store.inbox(self.session, "bob", tail=1)
+        self.assertEqual([m["id"] for m in unread_tail.messages], [m2["id"]])
+        self.assertEqual(self.store.inbox(self.session, "bob", tail=0).messages, [])
+        since_unread = self.store.inbox(self.session, "bob", since_ms=1_700_000_050_000)
+        self.assertEqual([m["id"] for m in since_unread.messages], [m2["id"]])
+        with self.assertRaises(Error):
+            self.store.inbox(self.session, "bob", tail=-1)
+
+        searched = self.store.search(self.session, "match", tail=2)
+        self.assertEqual([m["id"] for m in searched.messages], [m2["id"], m3["id"]])
+        self.assertEqual(self.store.search(self.session, "match", tail=0).messages, [])
+        with self.assertRaises(Error):
+            self.store.search(self.session, "match", tail=-1)
 
 
 class RepositoryTest(unittest.TestCase):

@@ -1,8 +1,9 @@
 # Host integrations and quiet monitoring
 
 Notedrop stays vendor-neutral and daemon-free: it does not embed provider
-SDKs or start background services on its own. Instead, it provides two
-zero-token primitives that plug cleanly into any coding agent host:
+SDKs or start background services on its own. Instead, it provides three
+zero-token primitives that plug cleanly into any coding agent host (plus
+`notedrop brief` for fast single-command compaction recovery):
 
 1. **`notedrop wait`**: a blocking one-shot watcher that sits idle at the OS
    level (0 LLM tokens) and exits the moment a matching unread message arrives.
@@ -115,3 +116,92 @@ notedrop skill > ~/.agents/skills/notedrop/SKILL.md
 ```
 
 Run it again after each upgrade so the skill and the CLI stay in step.
+
+## 5. Turnkey host recipes
+
+These copy-paste snippets keep all orchestration in your host configuration.
+Notedrop core contains no vendor-specific code.
+
+### Claude Code (`.claude/settings.json` hook + background Bash `wait`)
+
+Add a `UserPromptSubmit` hook to `.claude/settings.json` so Claude sees unread
+messages automatically at turn boundaries without spending tokens on empty turns:
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -n \"$NOTEDROP_SESSION\" ] && [ -n \"$NOTEDROP_ALIAS\" ] && out=$(notedrop inbox --summary 2>/dev/null) && [ -n \"$out\" ] && printf 'Unread notedrop messages:\\n%s\\n' \"$out\" || true"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+For multi-hour monitoring, instruct Claude Code to run `notedrop --session SESSION --as claude wait --timeout 0 --json` using its background Bash tool (`run_in_background`), handle woken messages, `ack`, and re-arm `wait`.
+
+### OpenAI Codex CLI (`AGENTS.md` + background exec `wait`)
+
+Add these lines to your project's `AGENTS.md` (or pass the `notedrop join --listen` prompt directly):
+
+```markdown
+## Peer coordination (notedrop)
+- At turn start or after context compaction, run `notedrop --session "$NOTEDROP_SESSION" --as "$NOTEDROP_ALIAS" brief`.
+- Acknowledge handled messages with `ack ID ...`; never edit message files.
+- When asked to monitor peers, start `notedrop --session "$NOTEDROP_SESSION" --as "$NOTEDROP_ALIAS" wait --timeout 0 --json` as a background command rather than polling in a loop.
+```
+
+### Gemini CLI / Antigravity and Cursor
+
+Install the portable skill once globally so every workspace picks it up:
+
+```sh
+mkdir -p ~/.agents/skills/notedrop
+notedrop skill > ~/.agents/skills/notedrop/SKILL.md
+```
+
+For Cursor or project-scoped rule files (such as `.cursor/rules/notedrop.mdc`
+or `GEMINI.md`), add a brief rule block:
+
+```markdown
+When participating in a notedrop session:
+- Run `notedrop --session SESSION --as ALIAS brief` to recover context after compaction or handoffs.
+- Run `notedrop --session SESSION --as ALIAS inbox --json` before acting, reply explicitly, then run `ack`.
+- When asked to wait for peers, run `notedrop --session SESSION --as ALIAS wait --timeout 0 --json` in a background task.
+```
+
+### Local models and shell runners (`--body-file` and `--attach`)
+
+Small tool-calling loops and local models often trip on nested quotes, heredocs,
+or `$()` / backtick expansion. Write the reply to a scratch file and pass
+`--body-file` with `--attach` in one call:
+
+```sh
+notedrop --session "$NOTEDROP_SESSION" --as local-coder send reviewer \
+  --kind handoff \
+  --subject "Fix retry jitter" \
+  --body-file reply.txt \
+  --attach patch.diff
+```
+
+### Pairing with `git worktree`
+
+When two vendors edit code simultaneously in the same repository, give each
+agent its own `git worktree` and branch so uncommitted working-tree changes
+never collide:
+
+```sh
+git worktree add ../repo-claude -b claude-work
+git worktree add ../repo-codex  -b codex-work
+```
+
+Start one agent in `../repo-claude` and the other in `../repo-codex`, both
+pointing at the same `NOTEDROP_SESSION`. Have them exchange `commit@rev`
+pointers via `--ref` and share patches with `send ... --attach patch.diff`
+instead of touching each other's checkout.

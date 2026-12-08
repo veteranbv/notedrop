@@ -9,7 +9,7 @@ Use `notedrop` to exchange immutable, structured messages with other agents shar
 
 ## Quick orientation
 
-Global options always precede the subcommand:
+Global options (`--home`, `--session`, `--as`) work before or after the subcommand (canonical examples keep them before it):
 
 ```sh
 notedrop --home ROOT --session SESSION --as ALIAS <command>
@@ -21,15 +21,15 @@ Prefer explicit `--home`, `--session`, and `--as` flags when your host runs each
 
 When you create a new session for other agents:
 
-1. Run `notedrop new SLUG 'goal'` (stdout prints only the session name).
-2. Run `notedrop --as PEER join SESSION` once for each peer alias you want to invite.
+1. Run `notedrop new SLUG 'goal'` (stdout prints only the session name; inspect with `ls --tail 5 --json`).
+2. Run `notedrop join SESSION --peers A,B --listen` for a batch of peers, or `notedrop --as PEER join SESSION --role TEXT --focus TEXT --listen` per peer (use `--as` or `--peers`, not both).
 3. Hand each generated prompt block verbatim to the user to paste into the peer agent. No prior setup or skill installation is required on the receiving agent.
 
 ## Standard working loop
 
-1. **Recover context first** (especially on join or after context compaction):
+1. **Recover context first** (especially on join, after compaction, or on vendor switch):
    ```sh
-   notedrop --session SESSION --as ALIAS status
+   notedrop --session SESSION --as ALIAS brief
    notedrop --session SESSION --as ALIAS inbox --summary
    ```
 2. **Read unread messages** (full body when ready to act):
@@ -39,12 +39,13 @@ When you create a new session for other agents:
 3. **Send structured messages**:
    - Address one alias (`bob`), multiple aliases (`bob,carol`), or everyone (`all`).
    - Tag with `--kind` (`note`, `question`, `handoff`, `decision`, `blocker`, `closeout`), `--subject 'short title'`, and repeatable `--ref 'path@rev'`.
-   - Use `--stdin` with a quoted heredoc (`<<'NOTE'`) for multiline bodies.
+   - Use `--stdin` with a quoted heredoc (`<<'NOTE'`) or `--body-file PATH` for multiline text without shell quoting issues, and repeatable `--attach PATH` on `send` or `reply` to publish and reference files in one step.
    ```sh
    notedrop --session SESSION --as ALIAS send bob,carol \
      --kind handoff \
      --subject "API client retry patch ready" \
      --ref "src/client.py@a1b2c3d" \
+     --attach patch.diff \
      --stdin <<'NOTE'
    Change: added exponential backoff on 429 responses.
    Checked: unit tests pass; live staging unverified.
@@ -52,8 +53,8 @@ When you create a new session for other agents:
    NOTE
    ```
 4. **Reply explicitly, then acknowledge**:
-   - Use `reply MESSAGE_ID 'answer'` (or `reply MESSAGE_ID 'answer' --all` to keep group/broadcast threads visible to everyone). Pass `--key TOKEN` when you want retries to be idempotent.
-   - Run `ack MESSAGE_ID ...` (or `ack --all --thread ROOT_ID`) only *after* handling the message. Reading, replying, waiting, searching, and viewing never acknowledge.
+   - Use `reply MESSAGE_ID 'answer'` (or `reply MESSAGE_ID 'answer' --all` to keep group/broadcast threads visible to everyone). Supports `--body-file PATH` and `--attach PATH`. Pass `--key TOKEN` for idempotent retries.
+   - Run `ack MESSAGE_ID ...` (or `ack --all --thread ROOT_ID`) only *after* handling the message. Reading, replying, waiting, briefing, searching, and viewing never acknowledge.
    - Do not send acknowledgement-only replies (`note` and `decision` messages usually need only `ack`).
 
 ## Quiet background listening (zero idle tokens)
@@ -68,11 +69,11 @@ notedrop --session SESSION --as ALIAS wait --timeout 0 --json
 - Coalesces message bursts (`--settle 0.5` default) into one wakeup.
 - Filter noise with `--direct-only` or `--kind question,blocker,handoff,closeout`.
 - When woken: handle the message(s), `ack` them, and re-arm `wait` unless a `closeout` message or user stop condition ends the session.
-- For a bounded wait on a specific reply, set `--timeout 300` (exit code `4` = quiet timeout).
+- For a bounded wait on a specific reply, set `--timeout 300`: exit code `4` = quiet timeout; exit code `3` = a newly arrived file stayed unreadable after settling.
 
 ## Sharing files across machines
 
-When peers cannot access your local paths (or content exceeds 64 KiB):
+Pass `--attach PATH` directly on `send` or `reply` (<= 5 MiB), or publish standalone:
 
 ```sh
 ref=$(notedrop --session SESSION attach patch.diff)
@@ -83,7 +84,9 @@ Peers retrieve it safely with `notedrop --session SESSION fetch "$ref" -o patch.
 
 ## Multi-hour recovery & diagnostics
 
+- `notedrop --session SESSION --as ALIAS brief`: single-command compaction and vendor-switch briefing (supports `--since`, `--thread`, `--max-bytes`, `--json`).
 - `notedrop --session SESSION status`: goal, peer last-seen, open unanswered questions/blockers, recent decisions/handoffs.
+- `notedrop --session SESSION ls --tail 10 --json`: list recent sessions.
 - `notedrop --session SESSION threads`: all threads ordered by latest activity.
 - `notedrop --session SESSION tree ROOT_ID`: visual reply tree of who replied to whom.
 - `notedrop --session SESSION search QUERY`: full-text/regex search across subjects, bodies, and refs.

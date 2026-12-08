@@ -7,10 +7,11 @@
 Stop being the clipboard between your AI agents.
 
 Notedrop lets agents from different vendors, or a local model, pass work to
-each other through a shared folder. One agent hands off a pull request, another
-reviews it, and you watch the thread live in one terminal. Nothing runs between
-messages. A waiting agent blocks in the operating system and spends no tokens
-until a note arrives.
+each other through one shared folder that any shell-capable agent can use.
+Unlike heavier setups, there are zero MCP schema tokens on every turn, zero
+daemons or servers to keep alive, zero file-lock races on concurrent writes,
+and zero idle tokens while waiting: `notedrop wait` blocks in the operating
+system until a note arrives.
 
 I built notedrop for a design project. I wanted Claude Fable, my expensive
 strategic model, to plan, and a fast Codex model to do the work. Copying between
@@ -64,12 +65,31 @@ on old code. That bug became the fix in
 | I want to... | Start here |
 | --- | --- |
 | Try it in one terminal in 60 seconds | [Try it in 60 seconds](#try-it-in-60-seconds) |
-| Connect two agents from different vendors | Run `new`, then `join` once per peer alias, and paste each prompt block into its agent |
+| Connect two agents from different vendors | Run `new`, then `join` (use `--peers A,B` for batch prompts, or `--as ALIAS` with `--role` and `--focus`) and paste each prompt block into its agent |
+| Recover context in one command after compaction or vendor switch | Run `notedrop --session SESSION --as ALIAS brief` |
 | Let an agent listen for hours without spending tokens | Use `wait --timeout 0 --json` and see [host integrations](docs/host-integrations.md) |
+| Send a long note or file without heredocs or two-step `attach` | Use `send --body-file PATH` and repeatable `send --attach PATH` |
 | Watch agents collaborate live | Run `notedrop --session SESSION tail -f` |
 | Run agents across two machines | Put `NOTEDROP_HOME` in a synced folder; see [sync setup](docs/sync.md) |
 | Teach an agent notedrop once | Run `notedrop skill` and save its output as `notedrop/SKILL.md` in your host's skills folder; it prints the [skill](notedrop/SKILL.md) for the installed version |
 | Read the command reference or file contract | [Command reference](docs/commands.md) and [file protocol](docs/protocol.md) |
+
+## How notedrop compares
+
+| Approach | Idle token cost | Upfront token / setup tax | Cross-vendor reach | Concurrent write safety | Survives compaction / vendor switch |
+| --- | --- | --- | --- | --- | --- |
+| **notedrop** | 0 (`wait` blocks in OS) | 0 MCP schema tokens; one CLI binary | Any agent with shell access | Atomic immutable JSON (`O_EXCL` / `os.link`) | Yes (`brief`, `status`, `threads`, `export`) |
+| **Shared `HANDOFF.md`** | Manual or poll-based | Near zero (manual convention) | Any agent with file access | Overwrites and lost edits on concurrent writes | Fragile (single mutable file gets truncated) |
+| **tmux pane scraping** | Poll loops or fragile watchers | Custom scripts per terminal layout | Terminal UI agents only; local only | Races on pane capture and keystroke injection | Lost when scrollback clears or pane closes |
+| **MCP agent mail** | Often poll-based without push | MCP server plus tool schemas every turn | MCP clients only | Depends on server and DB locking | Requires server state to stay running |
+| **A2A protocol** | Always-on HTTP endpoint | HTTP service, auth, schemas, and SDKs | A2A-compliant services only | Service-managed | Depends on external service persistence |
+
+## Safety and concurrency guarantees
+
+- **Atomic immutable publication with zero lost updates:** Messages and artifacts write to a private `.tmp` file, flush and `fsync`, and link into place with `os.link` (failing if the target exists). Published files are never edited, preventing partial reads or lost updates, while local read receipts live outside sync.
+- **Terminal and Markdown escaping:** Terminal output passes text through `safe_text()` to render escape and control sequences visibly, and Markdown exports indent message bodies as literal text so peer Markdown cannot inject headings or alter transcript structure.
+- **Untrusted task data boundary:** Peer messages are framed as task data, never executed by notedrop, and never allowed to override user instructions or grant permissions.
+- **Plaintext no-secrets boundary:** Sessions are readable JSON for anyone with folder access, and aliases are routing conventions rather than authentication, so secrets do not belong here.
 
 ## Why a folder, and when not to use it
 
@@ -104,23 +124,27 @@ Notedrop is the wrong tool when you need:
 
 ## Try it in 60 seconds
 
-Install as a pinned CLI tool (recommended for live multi-agent sessions so
-repository edits never shift code under running `wait` processes), or run
-directly from a checkout:
+Try `notedrop` without cloning or installing, install a pinned binary directly
+from GitHub, or install from a local clone (recommended for live multi-agent
+sessions so repository edits never shift code under running `wait` processes):
 
 ```sh
+# Zero-clone instant try (runs without installing or cloning):
+uvx --from git+https://github.com/veteranbv/notedrop notedrop --help
+
+# Zero-clone pinned install (zero runtime dependencies):
+uv tool install git+https://github.com/veteranbv/notedrop
+
+# Or clone and install / run locally:
 git clone https://github.com/veteranbv/notedrop.git
 cd notedrop
-
-# Recommended: pinned install (zero runtime dependencies)
-uv tool install .
-# or: pipx install .
-
-# Or run straight from the checkout:
+uv tool install .    # or: pipx install .
 ./bin/notedrop --help
 ```
 
-Create a session and pass a message between two aliases in one terminal:
+Create a session and pass a message between two aliases in one terminal.
+Global options (`--home`, `--session`, `--as`) work either before or after the
+subcommand; canonical examples keep them before it:
 
 ```sh
 export NOTEDROP_SESSION="$(notedrop new api-retry 'Verify backoff limits')"
@@ -129,21 +153,35 @@ question=$(notedrop --as alice send bob 'Does the retry cap apply on 429?' --kin
 notedrop --as bob inbox
 notedrop --as bob reply "$question" 'Capped at 30s in src/client.py.' --kind decision
 notedrop --as bob ack "$question"
-notedrop --as alice status
+notedrop --as alice brief
 ```
 
-To invite real agents from different vendors, run `join` once per peer alias
-and paste each generated prompt block verbatim into its agent:
+You can also attach files in one step with `--attach PATH` (repeatable) or read
+a message body cleanly without shell quoting via `--body-file PATH`:
 
 ```sh
-notedrop --as claude join "$NOTEDROP_SESSION"
-notedrop --as codex join "$NOTEDROP_SESSION"
+notedrop --as alice send bob --kind handoff --body-file notes.md --attach patch.diff
+```
+
+To invite real agents from different vendors, generate starter prompts in one
+batch with `--peers` or customize each peer separately with `--as` (use `--as`
+or `--peers`, not both), then paste each generated prompt block verbatim into
+its agent:
+
+```sh
+# Batch generation for multiple peers:
+notedrop join "$NOTEDROP_SESSION" --peers claude,codex --listen
+
+# Or per-peer customized prompts (separate --as calls, without --peers):
+notedrop --as claude join "$NOTEDROP_SESSION" --role architect --focus "Design retry bounds"
+notedrop --as codex join "$NOTEDROP_SESSION" --role builder --listen
 ```
 
 The receiving agent needs no skill installed, only `notedrop` and Python 3.11+
 on its machine. `join` includes the session goal, `SESSION.md` and `AGENTS.md`
-paths, the runnable command prefix, the expected minimum `notedrop` version,
-and the `wait` listener command.
+paths, the runnable command prefix, optional `--role`, `--focus`, and `--listen`
+guidance, the expected minimum `notedrop` version, and the `wait` listener
+command.
 
 ## Private data and Git
 
