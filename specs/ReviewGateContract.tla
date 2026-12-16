@@ -15,6 +15,10 @@
 \*    Block on `request_edited` only when no strictly newer unedited owner request for the
 \*    same head/generation supersedes the edited comment (requiring a fresh completion +
 \*    receipt strictly after that newer unedited request).
+\* 4. review_contract.py (SEC-09, ExternalOrContractDocNeverExempt):
+\*    `docs_only` applies only when the PR author is the repository owner AND every changed
+\*    file is a non-contract Markdown file under `docs/*.md` (never external/fork PRs and
+\*    never README.md, AGENTS.md, or contract/hook docs).
 
 EXTENDS Naturals, FiniteSets
 
@@ -27,9 +31,10 @@ VARIABLES
     now,
     prOpen,
     prDraft,
+    prAuthor,
+    changeKind,
     headSha,
     baseVersion,
-    exemption,
     epoch,
     unresolvedThreads,
     reqTime,
@@ -53,12 +58,17 @@ VARIABLES
     inFlightRetriggerDropped,
     pushedBackFromH1
 
-vars == <<now, prOpen, prDraft, headSha, baseVersion, exemption, epoch, unresolvedThreads,
+vars == <<now, prOpen, prDraft, prAuthor, changeKind, headSha, baseVersion, epoch, unresolvedThreads,
           reqTime, reqHead, editedReqTime, editedReqHead,
           codeStatus, codeSha, codeCompletedAt, codeUnresolved, codeReceiptAt, codeReceiptSha,
           secStatus, secSha, secCompletedAt, secUnresolved,
           gateState, gateRunCount, retriggerPending, retriggerDropped,
           inFlightRetriggerDropped, pushedBackFromH1>>
+
+Exemption ==
+    IF prAuthor = "owner" /\ changeKind = "non_contract_doc"
+    THEN "docs_only"
+    ELSE "none"
 
 HasValidRequest ==
     /\ reqHead = headSha
@@ -95,7 +105,7 @@ CodeReviewCompleted ==
 
 CodeReviewPasses ==
     \/ CodeReviewCompleted
-    \/ /\ exemption = "docs_only"
+    \/ /\ Exemption = "docs_only"
        /\ ~HeadFindings(codeSha, codeUnresolved)
        /\ ~CodeHeadSummaryBlocking
 
@@ -126,9 +136,10 @@ TypeOK ==
     /\ now \in 0..MaxTime
     /\ prOpen \in BOOLEAN
     /\ prDraft \in BOOLEAN
+    /\ prAuthor \in {"owner", "external"}
+    /\ changeKind \in {"code", "contract_doc", "non_contract_doc"}
     /\ headSha \in Shas
     /\ baseVersion \in {1, 2}
-    /\ exemption \in {"none", "docs_only"}
     /\ epoch \in 0..MaxTime
     /\ unresolvedThreads \in {0, 1}
     /\ reqTime \in 0..MaxTime
@@ -156,9 +167,10 @@ Init ==
     /\ now = 0
     /\ prOpen = TRUE
     /\ prDraft = FALSE
+    /\ prAuthor \in {"owner", "external"}
+    /\ changeKind \in {"code", "contract_doc", "non_contract_doc"}
     /\ headSha = "H1"
     /\ baseVersion = 1
-    /\ exemption \in {"none", "docs_only"}
     /\ epoch = 0
     /\ unresolvedThreads = 0
     /\ reqTime = 0
@@ -187,7 +199,7 @@ ConvertToDraftAndReady ==
     /\ prOpen
     /\ now' = now + 1
     /\ epoch' = now + 1
-    /\ UNCHANGED <<prOpen, prDraft, headSha, baseVersion, exemption, unresolvedThreads,
+    /\ UNCHANGED <<prOpen, prDraft, prAuthor, changeKind, headSha, baseVersion, unresolvedThreads,
                    reqTime, reqHead, editedReqTime, editedReqHead,
                    codeStatus, codeSha, codeCompletedAt, codeUnresolved, codeReceiptAt, codeReceiptSha,
                    secStatus, secSha, secCompletedAt, secUnresolved,
@@ -200,7 +212,7 @@ ChangeBaseRef ==
     /\ now' = now + 1
     /\ baseVersion' = 2
     /\ epoch' = now + 1
-    /\ UNCHANGED <<prOpen, prDraft, headSha, exemption, unresolvedThreads,
+    /\ UNCHANGED <<prOpen, prDraft, prAuthor, changeKind, headSha, unresolvedThreads,
                    reqTime, reqHead, editedReqTime, editedReqHead,
                    codeStatus, codeSha, codeCompletedAt, codeUnresolved, codeReceiptAt, codeReceiptSha,
                    secStatus, secSha, secCompletedAt, secUnresolved,
@@ -213,11 +225,12 @@ PushToH2 ==
     /\ ~pushedBackFromH1
     /\ now' = now + 1
     /\ headSha' = "H2"
+    /\ changeKind' \in (IF changeKind = "non_contract_doc" THEN {"non_contract_doc", "contract_doc"} ELSE {changeKind})
     /\ pushedBackFromH1' = TRUE
     /\ gateState' = "completed_fail"
     /\ gateRunCount' = 1
     /\ retriggerPending' = FALSE
-    /\ UNCHANGED <<prOpen, prDraft, baseVersion, exemption, epoch, unresolvedThreads,
+    /\ UNCHANGED <<prOpen, prDraft, prAuthor, baseVersion, epoch, unresolvedThreads,
                    reqTime, reqHead, editedReqTime, editedReqHead,
                    codeStatus, codeSha, codeCompletedAt, codeUnresolved, codeReceiptAt, codeReceiptSha,
                    secStatus, secSha, secCompletedAt, secUnresolved,
@@ -233,7 +246,7 @@ ForcePushBackToH1 ==
     /\ gateState' = "completed_fail"
     /\ gateRunCount' = 2
     /\ retriggerPending' = FALSE
-    /\ UNCHANGED <<prOpen, prDraft, baseVersion, exemption, unresolvedThreads,
+    /\ UNCHANGED <<prOpen, prDraft, prAuthor, changeKind, baseVersion, unresolvedThreads,
                    reqTime, reqHead, editedReqTime, editedReqHead,
                    codeStatus, codeSha, codeCompletedAt, codeUnresolved, codeReceiptAt, codeReceiptSha,
                    secStatus, secSha, secCompletedAt, secUnresolved,
@@ -244,7 +257,7 @@ OwnerPostRequest ==
     /\ now' = now + 1
     /\ reqTime' = now + 1
     /\ reqHead' = headSha
-    /\ UNCHANGED <<prOpen, prDraft, headSha, baseVersion, exemption, epoch, unresolvedThreads,
+    /\ UNCHANGED <<prOpen, prDraft, prAuthor, changeKind, headSha, baseVersion, epoch, unresolvedThreads,
                    editedReqTime, editedReqHead,
                    codeStatus, codeSha, codeCompletedAt, codeUnresolved, codeReceiptAt, codeReceiptSha,
                    secStatus, secSha, secCompletedAt, secUnresolved,
@@ -256,7 +269,7 @@ OwnerEditRequest ==
     /\ editedReqTime < reqTime
     /\ editedReqTime' = reqTime
     /\ editedReqHead' = reqHead
-    /\ UNCHANGED <<now, prOpen, prDraft, headSha, baseVersion, exemption, epoch, unresolvedThreads,
+    /\ UNCHANGED <<now, prOpen, prDraft, prAuthor, changeKind, headSha, baseVersion, epoch, unresolvedThreads,
                    reqTime, reqHead,
                    codeStatus, codeSha, codeCompletedAt, codeUnresolved, codeReceiptAt, codeReceiptSha,
                    secStatus, secSha, secCompletedAt, secUnresolved,
@@ -270,7 +283,7 @@ CodexPostCodeReceipt ==
     /\ codeReceiptAt' = now + 1
     /\ codeReceiptSha' = headSha
     /\ retriggerPending' = TRUE
-    /\ UNCHANGED <<prOpen, prDraft, headSha, baseVersion, exemption, epoch, unresolvedThreads,
+    /\ UNCHANGED <<prOpen, prDraft, prAuthor, changeKind, headSha, baseVersion, epoch, unresolvedThreads,
                    reqTime, reqHead, editedReqTime, editedReqHead,
                    codeStatus, codeSha, codeCompletedAt, codeUnresolved,
                    secStatus, secSha, secCompletedAt, secUnresolved,
@@ -287,7 +300,7 @@ CodexUpdateCodeSummary(unres) ==
     /\ codeUnresolved' = unres
     /\ unresolvedThreads' = IF unres = "true" THEN 1 ELSE unresolvedThreads
     /\ retriggerPending' = TRUE
-    /\ UNCHANGED <<prOpen, prDraft, headSha, baseVersion, exemption, epoch,
+    /\ UNCHANGED <<prOpen, prDraft, prAuthor, changeKind, headSha, baseVersion, epoch,
                    reqTime, reqHead, editedReqTime, editedReqHead,
                    codeReceiptAt, codeReceiptSha,
                    secStatus, secSha, secCompletedAt, secUnresolved,
@@ -303,7 +316,7 @@ CodexUpdateSecuritySummary(st, unres) ==
     /\ secSha' = headSha
     /\ secCompletedAt' = now + 1
     /\ secUnresolved' = unres
-    /\ UNCHANGED <<prOpen, prDraft, headSha, baseVersion, exemption, epoch, unresolvedThreads,
+    /\ UNCHANGED <<prOpen, prDraft, prAuthor, changeKind, headSha, baseVersion, epoch, unresolvedThreads,
                    reqTime, reqHead, editedReqTime, editedReqHead,
                    codeStatus, codeSha, codeCompletedAt, codeUnresolved, codeReceiptAt, codeReceiptSha,
                    gateState, gateRunCount, retriggerPending, retriggerDropped,
@@ -312,7 +325,7 @@ CodexUpdateSecuritySummary(st, unres) ==
 ResolveThreads ==
     /\ unresolvedThreads = 1
     /\ unresolvedThreads' = 0
-    /\ UNCHANGED <<now, prOpen, prDraft, headSha, baseVersion, exemption, epoch,
+    /\ UNCHANGED <<now, prOpen, prDraft, prAuthor, changeKind, headSha, baseVersion, epoch,
                    reqTime, reqHead, editedReqTime, editedReqHead,
                    codeStatus, codeSha, codeCompletedAt, codeUnresolved, codeReceiptAt, codeReceiptSha,
                    secStatus, secSha, secCompletedAt, secUnresolved,
@@ -327,7 +340,7 @@ RunRetrigger ==
            gateState' = "running_fresh"
        ELSE
            UNCHANGED gateState
-    /\ UNCHANGED <<now, prOpen, prDraft, headSha, baseVersion, exemption, epoch, unresolvedThreads,
+    /\ UNCHANGED <<now, prOpen, prDraft, prAuthor, changeKind, headSha, baseVersion, epoch, unresolvedThreads,
                    reqTime, reqHead, editedReqTime, editedReqHead,
                    codeStatus, codeSha, codeCompletedAt, codeUnresolved, codeReceiptAt, codeReceiptSha,
                    secStatus, secSha, secCompletedAt, secUnresolved,
@@ -337,7 +350,7 @@ GateSnapshotStale ==
     /\ gateState = "running_fresh"
     /\ ~Qualified
     /\ gateState' = "running_stale"
-    /\ UNCHANGED <<now, prOpen, prDraft, headSha, baseVersion, exemption, epoch, unresolvedThreads,
+    /\ UNCHANGED <<now, prOpen, prDraft, prAuthor, changeKind, headSha, baseVersion, epoch, unresolvedThreads,
                    reqTime, reqHead, editedReqTime, editedReqHead,
                    codeStatus, codeSha, codeCompletedAt, codeUnresolved, codeReceiptAt, codeReceiptSha,
                    secStatus, secSha, secCompletedAt, secUnresolved,
@@ -349,7 +362,7 @@ GateFinish ==
     /\ gateState' = IF gateState = "running_stale" THEN "completed_fail"
                     ELSE IF Qualified THEN "completed_pass"
                     ELSE "completed_fail"
-    /\ UNCHANGED <<now, prOpen, prDraft, headSha, baseVersion, exemption, epoch, unresolvedThreads,
+    /\ UNCHANGED <<now, prOpen, prDraft, prAuthor, changeKind, headSha, baseVersion, epoch, unresolvedThreads,
                    reqTime, reqHead, editedReqTime, editedReqHead,
                    codeStatus, codeSha, codeCompletedAt, codeUnresolved, codeReceiptAt, codeReceiptSha,
                    secStatus, secSha, secCompletedAt, secUnresolved,
@@ -381,7 +394,12 @@ Next ==
     \/ Terminated
 
 GenerationResetInvalidatesOldReview ==
-    (exemption = "none" /\ epoch > 0 /\ reqTime <= epoch) => ~Qualified
+    (Exemption = "none" /\ epoch > 0 /\ reqTime <= epoch) => ~Qualified
+
+ExternalOrContractDocNeverExempt ==
+    (prAuthor = "external" \/ changeKind \in {"code", "contract_doc"}) =>
+        /\ Exemption = "none"
+        /\ (Qualified => CodeReviewCompleted)
 
 UnresolvedThreadsAlwaysBlock ==
     (unresolvedThreads > 0) => ~Qualified

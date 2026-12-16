@@ -34,7 +34,18 @@ commit SHAs for external actions and `@sha256:<64-hex>` digests for
 `docker://` references, allows `pull_request_target` only in
 `review-gate-trusted.yml` and `dependabot-auto-merge.yml`, and disallows
 `workflow_run`. `check_tla.py` runs TLC model checking on every `.tla`/`.cfg`
-specification pair under `specs/`. zizmor audits `.github` offline for
+specification pair under `specs/` (`MessagePublication.tla`, `QuorumWait.tla`,
+`ReadReceiptLifecycle.tla`, `ReviewGateContract.tla`, `SessionAndAttach.tla`,
+and `WaitAndSettle.tla`). `QuorumWait.tla` models quorum `wait --expect`
+across two expected peers plus optional unrelated or unreadable files,
+verifying zero-ack (`QuorumWaitNeverAcknowledges`), full-quorum exit `0`
+(`Exit0RequiresFullQuorum`), non-swallowed warnings when a conflict or corrupt
+file breaks quorum during settle (`NoSwallowedNewWarningOnQuorumDrop`), no
+premature exit `3` after a deadline-truncated settle
+(`NoExit3OnTruncatedSettle`), and faithful partial-quorum delivery on timeout
+exit `4` (`TimeoutNeverDropsPartialQuorum`). `ReviewGateContract.tla` models
+the review gate and retrigger workflows, including
+`ExternalOrContractDocNeverExempt`. zizmor audits `.github` offline for
 privileged triggers, injection, credential persistence, and permissions; an
 intentional finding carries an inline `# zizmor: ignore[...]` with its reason.
 
@@ -62,8 +73,12 @@ intentional finding carries an inline `# zizmor: ignore[...]` with its reason.
 
 `review_contract.py` supports two narrow Codex-review exemptions that waive
 only waiting for a code-review receipt (never lifecycle, thread, attribution,
-identity, or summary-finding checks): `docs_only` (non-`AGENTS.md` Markdown
-docs) and `dependabot_minor_or_patch` (non-`.github/` manifest updates where
+identity, or summary-finding checks): `docs_only` (PRs authored by the
+repository owner with no renamed files that touch only non-contract `docs/*.md`
+files, excluding `README.md`, `AGENTS.md`, `docs/protocol.md`,
+`docs/commands.md`, `docs/host-integrations.md`, and `docs/ci.md`, matching
+`ci.yml`; external or fork PRs and contract-doc changes never qualify) and
+`dependabot_minor_or_patch` (non-`.github/` manifest updates where
 every commit is authored by exact Dependabot identity and committed by
 Dependabot or GitHub's `noreply@github.com` web-flow committer, and every
 SemVer bump in the PR title is a non-breaking minor/patch bump, with `0.x`
