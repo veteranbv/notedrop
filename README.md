@@ -70,7 +70,8 @@ on old code. That bug became the fix in
 | Try it in one terminal in 60 seconds | [Try it in 60 seconds](#try-it-in-60-seconds) |
 | Connect two agents from different vendors | Run `new`, then `join` (use `--peers A,B` for batch prompts, or `--as ALIAS` with `--role` and `--focus`) and paste each prompt block into its agent |
 | Recover context in one command after compaction or vendor switch | Run `notedrop --session SESSION --as ALIAS brief` |
-| Let an agent listen for hours without spending tokens | Use `wait --timeout 0 --json` and see [host integrations](docs/host-integrations.md) |
+| Let an agent listen for hours without spending tokens | Use `wait --timeout 0 --json` (or `wait --expect alice,bob` for a multi-peer barrier) and see [host integrations](docs/host-integrations.md) |
+| Tag, filter, and scope long threads cleanly | Pass repeatable `--meta key=value` on `send`/`reply` (filter on `inbox`, `wait`, `tail`, `export`, `search`, `ack --all`) and run `status --thread ID` |
 | Send a long note or file without heredocs or two-step `attach` | Use `send --body-file PATH` and repeatable `send --attach PATH` |
 | Watch agents collaborate live | Run `notedrop --session SESSION tail -f` |
 | Run agents across two machines | Put `NOTEDROP_HOME` in a synced folder; see [sync setup](docs/sync.md) |
@@ -89,7 +90,7 @@ on old code. That bug became the fix in
 
 ## Safety and concurrency guarantees
 
-- **Atomic immutable publication with zero lost updates:** Messages and artifacts write to a private `.tmp` file, flush and `fsync`, and link into place with `os.link` (failing if the target exists). Published files are never edited, preventing partial reads or lost updates, while local read receipts live outside sync.
+- **Atomic immutable publication with zero lost updates:** Messages (`v: 3`, requiring notedrop `0.4.0+` to read, with read-only compatibility for existing `v: 1` and `v: 2` messages) and content-addressed 64-hex SHA-256 artifacts (with read-only compatibility for legacy 16-hex artifacts) write to a private `.tmp` file, flush and `fsync`, and link into place with `os.link` (failing if the target exists). Published files are never edited, preventing partial reads or lost updates, while local read receipts live outside sync.
 - **Terminal and Markdown escaping:** Terminal output passes text through `safe_text()` to render escape and control sequences visibly, and Markdown exports indent message bodies as literal text so peer Markdown cannot inject headings or alter transcript structure.
 - **Untrusted task data boundary:** Peer messages are framed as task data, never executed by notedrop, and never allowed to override user instructions or grant permissions.
 - **Plaintext no-secrets boundary:** Sessions are readable JSON for anyone with folder access, and aliases are routing conventions rather than authentication, so secrets do not belong here.

@@ -27,11 +27,14 @@ from .store import (
     alias,
     body_text,
     checked,
+    expect_peers,
     kind_value,
     message_kind,
+    message_meta,
     message_recipients,
     message_refs,
     message_subject,
+    meta_dict,
 )
 
 SKILL_RESOURCE = "SKILL.md"
@@ -247,6 +250,14 @@ def parser():
             help="attach a local file (<= 5 MiB) and include its artifact ref (repeatable)",
         )
         command.add_argument(
+            "--meta",
+            dest="meta",
+            action="append",
+            default=None,
+            metavar="KEY=VALUE",
+            help="attach structured metadata (repeatable, <= 16 entries, KEY=VALUE)",
+        )
+        command.add_argument(
             "--key",
             help="optional idempotency key (<= 128 UTF-8 bytes) for safe retries",
         )
@@ -262,6 +273,14 @@ def parser():
     inbox.add_argument("--kind", help="comma-separated message kinds to include")
     inbox.add_argument("--from", dest="sender", help="only messages from this alias")
     inbox.add_argument("--thread", help="only messages in this root thread ID")
+    inbox.add_argument(
+        "--meta",
+        dest="meta",
+        action="append",
+        default=None,
+        metavar="KEY=VALUE",
+        help="only messages matching KEY=VALUE metadata (repeatable, AND semantics)",
+    )
     inbox.add_argument(
         "--since",
         help="only messages at or after this ISO-8601 UTC timestamp or duration (e.g. 2h)",
@@ -302,7 +321,23 @@ def parser():
     wait.add_argument("--direct-only", action="store_true", help="ignore 'all' broadcasts")
     wait.add_argument("--kind", help="comma-separated message kinds to wake on")
     wait.add_argument("--from", dest="sender", help="only wake on messages from this alias")
+    wait.add_argument(
+        "--expect",
+        dest="expect",
+        action="append",
+        default=None,
+        metavar="PEERS",
+        help="wait until unread messages arrive from every listed alias (comma-separated or repeatable)",
+    )
     wait.add_argument("--thread", help="only wake on messages in this root thread ID")
+    wait.add_argument(
+        "--meta",
+        dest="meta",
+        action="append",
+        default=None,
+        metavar="KEY=VALUE",
+        help="only wake on messages matching KEY=VALUE metadata (repeatable, AND semantics)",
+    )
     wait.add_argument("--summary", action="store_true", help="print compact summaries")
     wait.add_argument("--json", action="store_true", help="print an array of messages")
 
@@ -326,6 +361,14 @@ def parser():
     tail.add_argument("--kind", help="comma-separated message kinds to include")
     tail.add_argument("--from", dest="sender", help="only messages from this alias")
     tail.add_argument("--thread", help="only messages in this root thread ID")
+    tail.add_argument(
+        "--meta",
+        dest="meta",
+        action="append",
+        default=None,
+        metavar="KEY=VALUE",
+        help="only messages matching KEY=VALUE metadata (repeatable, AND semantics)",
+    )
     tail.add_argument("--summary", action="store_true", help="print compact one-line summaries")
     tail.add_argument("--json", action="store_true", help="print newline-delimited JSON objects")
 
@@ -345,6 +388,14 @@ def parser():
     ack.add_argument("--kind", help="with --all: comma-separated kinds to acknowledge")
     ack.add_argument("--from", dest="sender", help="with --all: only messages from this alias")
     ack.add_argument("--thread", help="with --all: only messages in this root thread ID")
+    ack.add_argument(
+        "--meta",
+        dest="meta",
+        action="append",
+        default=None,
+        metavar="KEY=VALUE",
+        help="with --all: only messages matching KEY=VALUE metadata (repeatable)",
+    )
     ack.add_argument("--json", action="store_true", help="print acknowledged IDs as JSON")
 
     export = add_cmd("export", help="export a local session or thread snapshot")
@@ -353,18 +404,34 @@ def parser():
     export.add_argument("--kind", help="comma-separated message kinds to include")
     export.add_argument("--from", dest="sender", help="only messages from this alias")
     export.add_argument(
+        "--meta",
+        dest="meta",
+        action="append",
+        default=None,
+        metavar="KEY=VALUE",
+        help="only messages matching KEY=VALUE metadata (repeatable, AND semantics)",
+    )
+    export.add_argument(
         "--since",
         help="only messages at or after this ISO-8601 UTC timestamp or duration (e.g. 2h)",
     )
     export.add_argument("--tail", type=int, help="include only the last N matching messages")
 
-    search = add_cmd("search", help="search subjects, bodies, and refs without acknowledging")
+    search = add_cmd("search", help="search subjects, bodies, refs, and meta without acknowledging")
     search.add_argument("query", help="substring or regular expression to match")
     search.add_argument("--regex", action="store_true", help="interpret query as a regex")
     search.add_argument("--case-sensitive", action="store_true", help="match case sensitively")
     search.add_argument("--kind", help="comma-separated message kinds to include")
     search.add_argument("--from", dest="sender", help="only messages from this alias")
     search.add_argument("--thread", help="only messages in this root thread ID")
+    search.add_argument(
+        "--meta",
+        dest="meta",
+        action="append",
+        default=None,
+        metavar="KEY=VALUE",
+        help="only messages matching KEY=VALUE metadata (repeatable, AND semantics)",
+    )
     search.add_argument(
         "--since",
         help="only messages at or after this ISO-8601 UTC timestamp or duration (e.g. 2h)",
@@ -381,6 +448,7 @@ def parser():
     threads.add_argument("--json", action="store_true")
 
     status = add_cmd("status", help="show a compact session digest for context recovery")
+    status.add_argument("--thread", help="scope digest to this root thread ID")
     status.add_argument("--json", action="store_true")
 
     brief = add_cmd("brief", help="show a bounded session brief for context recovery")
@@ -453,6 +521,20 @@ def parse_kinds(raw):
     if not parts:
         raise Error("--kind must name at least one valid kind")
     return [kind_value(item) for item in parts]
+
+
+def parse_meta_args(items):
+    if items is None:
+        return None
+    parsed = {}
+    for raw in items:
+        if not isinstance(raw, str) or "=" not in raw:
+            raise Error(f"Invalid --meta value {raw!r}; expected KEY=VALUE")
+        key, value = raw.split("=", 1)
+        if key in parsed:
+            raise Error(f"Duplicate meta key: {key!r}")
+        parsed[key] = value
+    return meta_dict(parsed)
 
 
 def parse_since(raw):
@@ -608,6 +690,7 @@ def message_summary_dict(message):
         "kind": message_kind(message),
         "subject": message_subject(message),
         "refs": message_refs(message),
+        "meta": message_meta(message),
         "preview": preview,
         "body_bytes": len(message["body"].encode("utf-8")),
     }
@@ -631,14 +714,20 @@ def print_message(message, flush=False):
         f"{message['from']} -> {format_recipients(message['to'])}  [{message_kind(message)}]"
     )
     print(header, flush=flush)
-    meta = f"thread {message['thread']}  reply-to {message['in_reply_to'] or '-'}"
+    meta_line = f"thread {message['thread']}  reply-to {message['in_reply_to'] or '-'}"
     subj = message_subject(message)
     if subj:
-        meta += f"  subject {safe_inline(subj)}"
-    print(meta, flush=flush)
+        meta_line += f"  subject {safe_inline(subj)}"
+    print(meta_line, flush=flush)
     refs = message_refs(message)
     if refs:
         print("refs: " + ", ".join(safe_inline(r) for r in refs), flush=flush)
+    msg_meta = message_meta(message)
+    if msg_meta:
+        print(
+            "meta: " + ", ".join(f"{k}={safe_inline(v)}" for k, v in sorted(msg_meta.items())),
+            flush=flush,
+        )
     print(safe_text(message["body"]), flush=flush)
     print(flush=flush)
 
@@ -683,6 +772,10 @@ def markdown(session, messages, warnings, thread=None):
         refs = message_refs(message)
         if refs:
             lines.append(f"- Refs: {', '.join(_md_code_span(r) for r in refs)}")
+        msg_meta = message_meta(message)
+        if msg_meta:
+            meta_spans = ", ".join(_md_code_span(f"{k}={v}") for k, v in sorted(msg_meta.items()))
+            lines.append(f"- Meta: {meta_spans}")
         lines.append("")
         # Normalize CRLF and escape control chars so bare CR or ANSI cannot break out.
         body = safe_text(message["body"].replace("\r\n", "\n"))
@@ -698,6 +791,8 @@ def _prepare_brief_item(item):
     copied["_safe_body"] = safe_text(body)
     copied["_md_subject"] = _md_code_span(copied["subject"])
     copied["_md_refs"] = [_md_code_span(r) for r in copied["refs"]]
+    msg_meta = copied.get("meta") or {}
+    copied["_md_meta"] = [_md_code_span(f"{k}={v}") for k, v in sorted(msg_meta.items())]
     return copied
 
 
@@ -787,6 +882,14 @@ def _render_brief_state(state, now_ms, note=""):
                     else [_md_code_span(r) for r in item["refs"]]
                 )
                 lines.append("  refs: " + ", ".join(md_refs))
+            msg_meta = item.get("meta") or {}
+            if msg_meta:
+                md_meta = (
+                    item["_md_meta"]
+                    if "_md_meta" in item
+                    else [_md_code_span(f"{k}={v}") for k, v in sorted(msg_meta.items())]
+                )
+                lines.append("  meta: " + ", ".join(md_meta))
             lines.append("")
             safe_body = (
                 item["_safe_body"]
@@ -1038,6 +1141,14 @@ def _fit_json_single_item(payload, key, original, max_bytes):
     final_item = dict(original)
     _trim_json_body(final_item, lo)
     payload[key] = [final_item]
+    while lo > 0 and _json_output_size(payload) > max_bytes:
+        lo -= 1
+        final_item = dict(original)
+        _trim_json_body(final_item, lo)
+        payload[key] = [final_item]
+    if _json_output_size(payload) > max_bytes:
+        payload[key] = []
+        return False
     return True
 
 
@@ -1093,6 +1204,8 @@ def print_brief(digest):
 def print_status(digest):
     now_ms = time.time_ns() // 1_000_000
     print(f"Session: {digest['session']}")
+    if digest.get("thread") is not None:
+        print(f"Thread: {digest['thread']}")
     goal = digest["goal"].strip()
     print(f"Goal: {safe_inline(goal) if goal else '(not supplied)'}")
     counts = (
@@ -1117,10 +1230,16 @@ def print_status(digest):
     print("Open questions / blockers:")
     if digest["open_questions"]:
         for item in digest["open_questions"]:
+            meta_suffix = ""
+            if item.get("meta"):
+                meta_str = ", ".join(
+                    f"{k}={safe_inline(v)}" for k, v in sorted(item["meta"].items())
+                )
+                meta_suffix = f"  [{meta_str}]"
             print(
                 f"  - {item['id']} [{item['kind']}] {item['from']} -> "
                 f"{format_recipients(item['to'])} ({format_age(item['ts'], now_ms)}): "
-                f"{safe_inline(item['subject'])}"
+                f"{safe_inline(item['subject'])}{meta_suffix}"
             )
     else:
         print("  (none)")
@@ -1128,9 +1247,15 @@ def print_status(digest):
     print("Recent decisions / handoffs / closeouts:")
     if digest["recent_highlights"]:
         for item in digest["recent_highlights"]:
+            meta_suffix = ""
+            if item.get("meta"):
+                meta_str = ", ".join(
+                    f"{k}={safe_inline(v)}" for k, v in sorted(item["meta"].items())
+                )
+                meta_suffix = f"  [{meta_str}]"
             print(
                 f"  - {item['id']} [{item['kind']}] {item['from']} "
-                f"({format_age(item['ts'], now_ms)}): {safe_inline(item['subject'])}"
+                f"({format_age(item['ts'], now_ms)}): {safe_inline(item['subject'])}{meta_suffix}"
             )
     else:
         print("  (none)")
@@ -1418,6 +1543,7 @@ def run_tail(store, session, args):
     if not 0.05 <= args.interval <= 60.0:
         raise Error("--interval must be between 0.05 and 60 seconds")
     kinds = parse_kinds(args.kind)
+    meta_filter = parse_meta_args(getattr(args, "meta", None))
 
     def emit_one(message):
         if args.json:
@@ -1430,7 +1556,11 @@ def run_tail(store, session, args):
 
     fingerprint, snapshot = store.baseline_and_read(session, lambda: store.scan(session))
     filtered = store.filter_messages(
-        snapshot.messages, kinds=kinds, sender=args.sender, thread=args.thread
+        snapshot.messages,
+        kinds=kinds,
+        sender=args.sender,
+        thread=args.thread,
+        meta=meta_filter,
     )
     initial = filtered[-args.lines :] if args.lines > 0 else []
     seen_ids = {m["id"] for m in filtered}
@@ -1454,7 +1584,11 @@ def run_tail(store, session, args):
             sys.stderr.flush()
         reported_warnings = set(snapshot.warnings)
         filtered = store.filter_messages(
-            snapshot.messages, kinds=kinds, sender=args.sender, thread=args.thread
+            snapshot.messages,
+            kinds=kinds,
+            sender=args.sender,
+            thread=args.thread,
+            meta=meta_filter,
         )
         for message in filtered:
             if message["id"] not in seen_ids:
@@ -1596,6 +1730,7 @@ def run(args):
     if args.command == "export":
         kinds = parse_kinds(args.kind)
         since_ms = parse_since(args.since)
+        meta_filter = parse_meta_args(args.meta)
         if args.thread is not None:
             checked(args.thread, ID, "thread ID")
         if args.sender is not None:
@@ -1606,6 +1741,7 @@ def run(args):
             kinds=kinds,
             sender=args.sender,
             thread=args.thread,
+            meta=meta_filter,
             since_ms=since_ms,
             tail=args.tail,
         )
@@ -1625,6 +1761,7 @@ def run(args):
             kinds=parse_kinds(args.kind),
             sender=args.sender,
             thread=args.thread,
+            meta=parse_meta_args(args.meta),
             since_ms=parse_since(args.since),
             tail=args.tail,
         )
@@ -1653,7 +1790,7 @@ def run(args):
         reader_opt = config["alias"]["value"]
         if reader_opt is not None:
             alias(reader_opt)
-        digest, warnings = store.status(session, reader=reader_opt)
+        digest, warnings = store.status(session, reader=reader_opt, thread=args.thread)
         if args.json:
             print(_json_dumps(digest))
         else:
@@ -1721,6 +1858,7 @@ def run(args):
             refs=args.refs,
             key=args.key,
             attachments=args.attachments,
+            meta=parse_meta_args(args.meta),
         )
         print(_json_dumps(message) if args.json else message["id"])
         emit_warnings(warnings)
@@ -1735,6 +1873,7 @@ def run(args):
             kinds=parse_kinds(args.kind),
             sender=args.sender,
             thread=args.thread,
+            meta=parse_meta_args(args.meta),
             since_ms=parse_since(args.since),
             tail=args.tail,
         )
@@ -1742,6 +1881,7 @@ def run(args):
         return warn(result.warnings)
 
     if args.command == "wait":
+        expect_list = expect_peers(args.expect)
         result, timed_out = store.wait(
             session,
             reader,
@@ -1752,9 +1892,23 @@ def run(args):
             kinds=parse_kinds(args.kind),
             sender=args.sender,
             thread=args.thread,
+            meta=parse_meta_args(args.meta),
+            expect=expect_list,
         )
         if timed_out:
-            if args.json:
+            if expect_list is not None:
+                expect_set = set(expect_list)
+                received_from = sorted(
+                    {m["from"] for m in result.messages if m["from"] in expect_set}
+                )
+                missing = [p for p in expect_list if p not in received_from]
+                detail = f"notedrop: timed out waiting for: {', '.join(missing)}"
+                if received_from:
+                    detail += f" (received from: {', '.join(received_from)})"
+                print(detail, file=sys.stderr)
+            if result.messages:
+                emit_messages(result.messages, as_json=args.json, summary=args.summary)
+            elif args.json:
                 print("[]")
             emit_warnings(result.warnings)
             return 4
@@ -1779,6 +1933,7 @@ def run(args):
             refs=args.refs,
             key=args.key,
             attachments=args.attachments,
+            meta=parse_meta_args(args.meta),
         )
         print(_json_dumps(message) if args.json else message["id"])
         emit_warnings(warnings)
@@ -1790,8 +1945,9 @@ def run(args):
             or args.kind is not None
             or args.sender is not None
             or args.thread is not None
+            or args.meta is not None
         ):
-            raise Error("--direct-only, --kind, --from, and --thread require --all")
+            raise Error("--direct-only, --kind, --from, --thread, and --meta require --all")
         if args.ack_all and args.message_ids:
             raise Error("Use explicit message IDs or --all, not both")
         if not args.ack_all and not args.message_ids:
@@ -1804,6 +1960,7 @@ def run(args):
                 kinds=parse_kinds(args.kind),
                 sender=args.sender,
                 thread=args.thread,
+                meta=parse_meta_args(args.meta),
             )
             if args.json:
                 print(_json_dumps(acked))

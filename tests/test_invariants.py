@@ -504,6 +504,169 @@ class StructuralAndSecurityInvariantTest(unittest.TestCase):
                 f"Bare message-ID receipt file leaked into NOTEDROP_HOME: {rel}",
             )
 
+    def test_v1_v2_and_legacy_16hex_artifacts_never_silently_migrated_and_wait_expect_never_acks(
+        self,
+    ) -> None:
+        home_arg = str(self.home)
+        code, out, err = self._run_cli(["--home", home_arg, "new", "compat-inv", "No migration"])
+        self.assertEqual(code, 0, err)
+        session = out.strip()
+        session_dir = self.home / "sessions" / session
+        messages_dir = session_dir / "messages"
+        artifacts_dir = session_dir / "artifacts"
+        artifacts_dir.mkdir()
+
+        v1_id = "1" * 32
+        v1_path = messages_dir / f"{v1_id}.json"
+        v1_path.write_text(
+            json.dumps(
+                {
+                    "v": 1,
+                    "id": v1_id,
+                    "session": session,
+                    "ts": 1700000000001,
+                    "from": "alice",
+                    "to": "bob",
+                    "thread": v1_id,
+                    "in_reply_to": None,
+                    "body": "Legacy v1 message",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        legacy_art_bytes = b"legacy-16-hex-bytes"
+        legacy_art_name = f"{hashlib.sha256(legacy_art_bytes).hexdigest()[:16]}-Legacy.txt"
+        legacy_art_path = artifacts_dir / legacy_art_name
+        legacy_art_path.write_bytes(legacy_art_bytes)
+
+        v2_id = "2" * 32
+        v2_path = messages_dir / f"{v2_id}.json"
+        v2_path.write_text(
+            json.dumps(
+                {
+                    "v": 2,
+                    "id": v2_id,
+                    "session": session,
+                    "ts": 1700000000002,
+                    "from": "alice",
+                    "to": ["bob"],
+                    "thread": v2_id,
+                    "in_reply_to": None,
+                    "kind": "handoff",
+                    "subject": "Legacy v2",
+                    "refs": [f"artifact:{legacy_art_name}"],
+                    "body": "Legacy v2 message",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        legacy_before = _published_inodes(session_dir)
+        fetch_out = self.root / "legacy-fetched.txt"
+
+        for argv, expected_code in (
+            (["--home", home_arg, "--session", session, "--as", "bob", "inbox", "--json"], 0),
+            (
+                [
+                    "--home",
+                    home_arg,
+                    "--session",
+                    session,
+                    "--as",
+                    "bob",
+                    "status",
+                    "--thread",
+                    v2_id,
+                    "--json",
+                ],
+                0,
+            ),
+            (["--home", home_arg, "--session", session, "--as", "bob", "brief", "--json"], 0),
+            (["--home", home_arg, "--session", session, "--as", "bob", "export"], 0),
+            (["--home", home_arg, "--session", session, "--as", "bob", "artifacts", "--json"], 0),
+            (
+                [
+                    "--home",
+                    home_arg,
+                    "--session",
+                    session,
+                    "--as",
+                    "bob",
+                    "fetch",
+                    f"artifact:{legacy_art_name}",
+                    "-o",
+                    str(fetch_out),
+                ],
+                0,
+            ),
+            (
+                [
+                    "--home",
+                    home_arg,
+                    "--session",
+                    session,
+                    "--as",
+                    "bob",
+                    "wait",
+                    "--expect",
+                    "alice",
+                    "--timeout",
+                    "1",
+                    "--settle",
+                    "0",
+                    "--json",
+                ],
+                0,
+            ),
+            (
+                [
+                    "--home",
+                    home_arg,
+                    "--session",
+                    session,
+                    "--as",
+                    "bob",
+                    "wait",
+                    "--expect",
+                    "alice,carol",
+                    "--timeout",
+                    "0.05",
+                    "--interval",
+                    "0.05",
+                    "--settle",
+                    "0",
+                    "--json",
+                ],
+                4,
+            ),
+            (
+                [
+                    "--home",
+                    home_arg,
+                    "--session",
+                    session,
+                    "--as",
+                    "carol",
+                    "send",
+                    "bob",
+                    "New v3 message",
+                    "--meta",
+                    "phase=verify",
+                    "--json",
+                ],
+                0,
+            ),
+        ):
+            code, _out, err = self._run_cli(argv)
+            self.assertEqual(code, expected_code, f"Command {argv} failed: {err}")
+            self.assertEqual(_tree_snapshot(self.state_home), {}, f"State mutated by {argv}")
+            current = _published_inodes(session_dir)
+            for rel, prev in legacy_before.items():
+                self.assertEqual(
+                    current.get(rel), prev, f"Legacy published file modified or removed: {rel}"
+                )
+
     def test_privacy_and_fixture_hygiene(self) -> None:
         scan_roots = (
             REPO / "tests",
