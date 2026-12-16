@@ -1,4 +1,5 @@
 name: review-gate-trusted
+run-name: "review-gate-trusted #${{ github.event.pull_request.number }}"
 
 # Required check `review-gate`: exact-version Codex review qualification (see
 # .github/scripts/review_contract.py, vendored from the shared evaluator).

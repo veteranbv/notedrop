@@ -469,6 +469,49 @@ class ReviewContractSmokeTest(unittest.TestCase):
         )
         self.assert_blocked(newer_edited, "request_edited")
 
+        # When a lifecycle epoch exists, an edited request with missing, unparseable,
+        # or epoch-equal timestamps must fail closed; explicit pre-epoch edits qualify.
+        for created_at, edited_at in (
+            ("2026-10-27T04:00:00Z", "2026-10-27T05:00:00Z"),
+            ("2026-10-27T04:00:00Z", None),
+            ("invalid-timestamp", "2026-10-27T04:05:00Z"),
+        ):
+            with self.subTest(created_at=created_at, edited_at=edited_at):
+                snap = _exempt_docs_snapshot()
+                snap["lifecycle_events"] = [
+                    {"type": "ReopenedEvent", "created_at": "2026-10-27T05:00:00Z"}
+                ]
+                item: dict = {
+                    "id": 1007,
+                    "author": snap["owner"],
+                    "author_type": "User",
+                    "created_at": created_at,
+                    "edited": True,
+                    "body": f"@codex review {snap['head_sha']}",
+                }
+                if edited_at is not None:
+                    item["last_edited_at"] = edited_at
+                snap["comments"].append(item)
+                self.assert_blocked(snap, "request_edited")
+
+        pre_epoch_ok = _exempt_docs_snapshot()
+        pre_epoch_ok["lifecycle_events"] = [
+            {"type": "ReopenedEvent", "created_at": "2026-10-27T05:00:00Z"}
+        ]
+        pre_epoch_ok["comments"].append(
+            {
+                "id": 1008,
+                "author": pre_epoch_ok["owner"],
+                "author_type": "User",
+                "created_at": "2026-10-27T04:00:00Z",
+                "last_edited_at": "2026-10-27T04:05:00Z",
+                "edited": True,
+                "body": f"@codex review {pre_epoch_ok['head_sha']}",
+            }
+        )
+        verdict = rc.evaluate(pre_epoch_ok)
+        self.assertTrue(verdict.qualified, verdict.reasons)
+
     def test_pre_epoch_clean_security_receipt_does_not_certify_post_epoch_null_findings(
         self,
     ) -> None:
@@ -621,6 +664,84 @@ class ReviewContractSmokeTest(unittest.TestCase):
         self.assertEqual(run_mock.call_count, rq.ATTEMPTS)
         self.assertEqual(sleep_mock.call_count, rq.ATTEMPTS - 1)
         self.assertIn("timed out", str(ctx.exception))
+
+    def test_final_query_uses_filtered_count_for_paginated_lifecycle_check(self) -> None:
+        query = rc._final_query()
+        self.assertIn("filteredCount", query)
+        self.assertNotIn("totalCount", query)
+
+        head = "a" * 40
+        base = "b" * 40
+
+        def make_page(files_nodes: list[dict], *, has_next: bool) -> dict:
+            return {
+                "data": {
+                    "repository": {
+                        "owner": {"__typename": "User", "login": "example-owner"},
+                        "pullRequest": {
+                            "state": "OPEN",
+                            "isDraft": False,
+                            "headRefOid": head,
+                            "baseRefName": "main",
+                            "baseRefOid": base,
+                            "title": "Large paginated PR",
+                            "body": "",
+                            "author": {"__typename": "User", "login": "example-owner"},
+                            "comments": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+                            "reviews": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+                            "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+                            "commits": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+                            "files": {
+                                "pageInfo": {
+                                    "hasNextPage": has_next,
+                                    "endCursor": "c1" if has_next else None,
+                                },
+                                "nodes": files_nodes,
+                            },
+                            "timelineItems": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+                        },
+                    }
+                }
+            }
+
+        def make_final(filtered_count: object) -> dict:
+            return {
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "state": "OPEN",
+                            "isDraft": False,
+                            "headRefOid": head,
+                            "baseRefName": "main",
+                            "baseRefOid": base,
+                            "timelineItems": {
+                                "filteredCount": filtered_count,
+                                "totalCount": 42,
+                                "nodes": [],
+                            },
+                        }
+                    }
+                }
+            }
+
+        pages = [
+            make_page([{"path": "a.py", "changeType": "MODIFIED"}], has_next=True),
+            make_page([{"path": "b.py", "changeType": "ADDED"}], has_next=False),
+            make_final(0),
+        ]
+        snap = rc.collect(lambda _args: pages.pop(0), "example-owner/notedrop", 1)
+        self.assertTrue(snap["complete"])
+        self.assertEqual(snap["changed_files"], ["a.py", "b.py"])
+
+        for bad_count in (None, False, True, "0", 1):
+            with self.subTest(bad_count=bad_count):
+                bad_pages = [
+                    make_page([{"path": "a.py", "changeType": "MODIFIED"}], has_next=True),
+                    make_page([{"path": "b.py", "changeType": "ADDED"}], has_next=False),
+                    make_final(bad_count),
+                ]
+                with self.assertRaisesRegex(rc.EvidenceError, "lifecycle changed"):
+                    rc.collect(lambda _args, seq=bad_pages: seq.pop(0), "example-owner/notedrop", 1)
 
 
 if __name__ == "__main__":
