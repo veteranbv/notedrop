@@ -86,7 +86,7 @@ Peers retrieve it safely with `notedrop --session SESSION fetch "$ref" -o patch.
 
 - `notedrop --session SESSION --as ALIAS brief`: single-command compaction and vendor-switch briefing (supports `--since`, `--thread`, `--max-bytes`, `--json`).
 - `notedrop --session SESSION status`: goal, peer last-seen, open unanswered questions/blockers, recent decisions/handoffs.
-- `notedrop --session SESSION ls --tail 10 --json`: list recent sessions.
+- `notedrop ls --tail 10 --json`: list recent sessions.
 - `notedrop --session SESSION threads`: all threads ordered by latest activity.
 - `notedrop --session SESSION tree ROOT_ID`: visual reply tree of who replied to whom.
 - `notedrop --session SESSION search QUERY`: full-text/regex search across subjects, bodies, and refs.

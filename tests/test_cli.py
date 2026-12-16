@@ -1173,10 +1173,10 @@ class CLITest(unittest.TestCase):
         self.run_cli("--as", "alice", "join", self.session, "--role", "line1\nline2", code=2)
         self.run_cli("--as", "alice", "join", self.session, "--focus", "x" * 513, code=2)
 
-        # Blank goal shows '(Not supplied.)'.
+        # Blank goal shows indented '(Not supplied.)'.
         blank_session = self.run_cli("new", "blank-goal").stdout.strip()
         blank_prompt = self.run_cli("--as", "alice", "join", blank_session).stdout
-        self.assertIn("Goal (session-supplied text):\n(Not supplied.)", blank_prompt)
+        self.assertIn("Goal (session-supplied text):\n    (Not supplied.)", blank_prompt)
 
     def test_ack_filters_require_all_and_doctor_and_fetch_missing_artifacts(self):
         sent = json.loads(
@@ -1292,6 +1292,528 @@ class CLITest(unittest.TestCase):
             ).stdout
         )
         self.assertTrue(json_budget["truncated"])
+
+    def test_export_markdown_escapes_controls_bare_cr_and_markdown_metadata(self):
+        body = "line1\r\nline2\r# Fake Heading\x1b[31m\x9b32m\u202e\U000e0041\ufe0f"
+        subject = "![px](https://example.test/p.png) `code` <b>bold</b>\x1b[31m\ufe0f"
+        ref = "[link](https://example.test) ``tick``\u202e"
+        self.run_cli(
+            "--as",
+            "alice",
+            "send",
+            "bob",
+            "--stdin",
+            "--subject",
+            subject,
+            "--ref",
+            ref,
+            data=body,
+        )
+        # Inspect raw bytes (text=False) so universal newlines cannot hide bare CR.
+        raw_res = subprocess.run(
+            [sys.executable, "-m", "notedrop", "export"],
+            env=self.env,
+            cwd=REPO,
+            capture_output=True,
+            timeout=15,
+        )
+        self.assertEqual(raw_res.returncode, 0, raw_res.stderr)
+        raw = raw_res.stdout
+        self.assertNotIn(b"\r", raw)
+        text = raw.decode("utf-8")
+        for forbidden in ("\x1b", "\x9b", "\u202e", "\U000e0041", "\ufe0f"):
+            self.assertNotIn(forbidden, text)
+        self.assertNotRegex(text, r"(?m)^# Fake Heading")
+        self.assertIn("    line1\n    line2\\r# Fake Heading\\x1b[31m", text)
+        # Subject and ref are fenced in dynamically sized inline code spans.
+        self.assertIn("- Subject: ``![px](https://example.test/p.png) `code`", text)
+        self.assertIn("- Refs: ```[link](https://example.test) ``tick``", text)
+        self.assertFalse((self.root / "state").exists())
+
+    def test_parse_since_bounds_durations_and_iso_timestamps(self):
+        for bad_since in (
+            "1000000d",
+            "9" * 19 + "d",
+            "9" * 5000 + "d",
+            "0001-01-01T00:00:00+05:00",
+            "1969-12-31T23:59:59Z",
+            "9999-12-31T23:59:59.999-05:00",
+        ):
+            with self.subTest(since=bad_since[:32]):
+                res = self.run_cli("brief", "--since", bad_since, code=2)
+                self.assertIn("notedrop:", res.stderr)
+                self.assertNotIn("Traceback", res.stderr)
+                self.run_cli("export", "--since", bad_since, code=2)
+
+        # Boundary timestamps (epoch 0 and end of year 9999) succeed cleanly.
+        self.run_cli("brief", "--since", "1970-01-01T00:00:00Z", code=0)
+        self.run_cli("brief", "--since", "9999-12-31T23:59:59.999Z", code=0)
+
+    def test_fetch_rejects_empty_output_path(self):
+        sample = self.root / "secret.bin"
+        sample.write_bytes(b"SECRET_BINARY_PAYLOAD")
+        ref = self.run_cli("attach", str(sample)).stdout.strip()
+        for extra in ((), ("--force",)):
+            with self.subTest(extra=extra):
+                res = self.run_cli("fetch", ref, "-o", "", *extra, code=2)
+                self.assertEqual(res.stdout, "")
+                self.assertIn("Output path must be non-empty", res.stderr)
+
+    def test_main_sigterm_non_main_thread_and_reentrant_safety(self):
+        import io
+        import threading
+        from contextlib import redirect_stdout
+
+        import notedrop.cli as cli
+
+        # Running main() from a non-main thread succeeds without signal ValueError.
+        results = []
+
+        def worker():
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                results.append(cli.main(["--as", "alice", "whoami"]))
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join(timeout=10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(results, [0])
+
+        # Re-entrant SIGTERM during unwind exits 143 with no traceback.
+        harness = (
+            "import os, signal, notedrop.cli as cli\n"
+            "def boom(args):\n"
+            "    os.kill(os.getpid(), signal.SIGTERM)\n"
+            "cli.run = boom\n"
+            "orig_sig = signal.signal\n"
+            "fired = [False]\n"
+            "def hook(sig, h):\n"
+            "    if h is signal.SIG_DFL and not fired[0]:\n"
+            "        fired[0] = True\n"
+            "        os.kill(os.getpid(), signal.SIGTERM)\n"
+            "    return orig_sig(sig, h)\n"
+            "signal.signal = hook\n"
+            "raise SystemExit(cli.main(['skill']))\n"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", harness],
+            env=self.env,
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(res.returncode, 143, res.stderr)
+        self.assertEqual(res.stderr, "")
+
+        # SIGTERM arriving during Error handling exits 143 cleanly with no traceback.
+        err_harness = (
+            "import os, signal, notedrop.cli as cli\n"
+            "from notedrop.fs import Error\n"
+            "def fail_run(args):\n"
+            "    raise Error('boom')\n"
+            "cli.run = fail_run\n"
+            "orig_safe = cli.safe_inline\n"
+            "def sig_during_err(val):\n"
+            "    os.kill(os.getpid(), signal.SIGTERM)\n"
+            "    return orig_safe(val)\n"
+            "cli.safe_inline = sig_during_err\n"
+            "raise SystemExit(cli.main(['skill']))\n"
+        )
+        res_err = subprocess.run(
+            [sys.executable, "-c", err_harness],
+            env=self.env,
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertIn(res_err.returncode, (2, 143), res_err.stderr)
+        self.assertNotIn("Traceback", res_err.stderr)
+
+    def test_escaping_inline_controls_variation_selectors_and_json_stealth(self):
+        import notedrop.cli as cli
+
+        # safe_text and safe_inline escape Variation Selectors while keeping ordinary UTF-8.
+        sample = "ok\ufe00\ufe0f\U000e0100\U000e01ef\n\t\r\x1b🚀café"
+        escaped_text = cli.safe_text(sample)
+        for ch in ("\ufe00", "\ufe0f", "\U000e0100", "\U000e01ef", "\r", "\x1b"):
+            self.assertNotIn(ch, escaped_text)
+        self.assertIn("\n", escaped_text)
+        self.assertIn("\t", escaped_text)
+        self.assertIn("🚀café", escaped_text)
+
+        escaped_inline = cli.safe_inline(sample)
+        for ch in ("\n", "\t", "\r", "\x1b", "\ufe00", "\ufe0f", "\U000e0100", "\U000e01ef"):
+            self.assertNotIn(ch, escaped_inline)
+        self.assertIn("\\n", escaped_inline)
+        self.assertIn("\\t", escaped_inline)
+        self.assertIn("🚀café", escaped_inline)
+
+        # JSON outputs preserve UTF-8 (including whoami --json) while escaping stealth chars.
+        utf_home = self.root / "café-mail"
+        who_env = dict(self.env, NOTEDROP_HOME=str(utf_home))
+        who_raw = self.run_cli("whoami", "--json", env=who_env).stdout
+        self.assertIn("café-mail", who_raw)
+        self.assertEqual(json.loads(who_raw)["home"]["value"], str(utf_home.resolve()))
+
+        stealth_body = (
+            "a\x7f\x80\x9b\x9d\u00ad\u061c\u200b\u200e\u200f\u2028\u2029\u202e"
+            "\u2060\u2064\u2066\ufe0f\ufeff\U000e0041\U000e0100café"
+        )
+        sent_raw = self.run_cli(
+            "--as", "alice", "send", "bob", "--stdin", "--json", data=stealth_body
+        ).stdout
+        self.assertIn("café", sent_raw)
+        for ch in (
+            "\x7f",
+            "\x80",
+            "\x9b",
+            "\x9d",
+            "\u00ad",
+            "\u061c",
+            "\u200b",
+            "\u200e",
+            "\u200f",
+            "\u2028",
+            "\u2029",
+            "\u202e",
+            "\u2060",
+            "\u2064",
+            "\u2066",
+            "\ufe0f",
+            "\ufeff",
+            "\U000e0041",
+            "\U000e0100",
+        ):
+            self.assertNotIn(ch, sent_raw)
+        self.assertEqual(json.loads(sent_raw)["body"], stealth_body)
+
+        for cmd in (
+            ("--as", "bob", "inbox", "--json"),
+            ("export", "--format", "jsonl"),
+            ("tail", "-n", "1", "--json"),
+            ("--as", "bob", "brief", "--json"),
+        ):
+            with self.subTest(cmd=cmd):
+                raw_out = self.run_cli(*cmd).stdout
+                for ch in (
+                    "\x9b",
+                    "\u00ad",
+                    "\u061c",
+                    "\u200b",
+                    "\u200e",
+                    "\u200f",
+                    "\u202e",
+                    "\u2060",
+                    "\ufeff",
+                    "\U000e0041",
+                    "\ufe0f",
+                    "\U000e0100",
+                ):
+                    self.assertNotIn(ch, raw_out)
+                self.assertIn("café", raw_out)
+
+        # brief --json --max-bytes 512 refits when stealth escaping expands past budget.
+        stealth_sess = self.run_cli("new", "json-stealth-budget", "Short").stdout.strip()
+        self.run_cli(
+            "--session",
+            stealth_sess,
+            "--as",
+            "alice",
+            "send",
+            "bob",
+            "--stdin",
+            data="x" + ("\x7f" * 100),
+        )
+        tight_stealth_res = self.run_cli(
+            "--session", stealth_sess, "--as", "bob", "brief", "--max-bytes", "512", "--json"
+        )
+        self.assertLessEqual(len(tight_stealth_res.stdout.encode("utf-8")), 512)
+        self.assertNotIn("\x7f", tight_stealth_res.stdout)
+        tight_stealth = json.loads(tight_stealth_res.stdout)
+        self.assertTrue(tight_stealth["truncated"])
+
+        # Same budget guarantee when session goal itself expands via stealth escaping.
+        goal_stealth_sess = self.run_cli(
+            "new", "goal-stealth-budget", "g" + ("\x7f" * 100)
+        ).stdout.strip()
+        tight_goal_res = self.run_cli(
+            "--session", goal_stealth_sess, "brief", "--max-bytes", "512", "--json"
+        )
+        self.assertLessEqual(len(tight_goal_res.stdout.encode("utf-8")), 512)
+        self.assertNotIn("\x7f", tight_goal_res.stdout)
+        self.assertTrue(json.loads(tight_goal_res.stdout)["truncated"])
+
+    def test_inline_escaping_in_new_status_whoami_doctor_warnings_and_join(self):
+        # Home path with ANSI escape and newline cannot inject raw controls or extra lines.
+        tricky_home = self.root / "home\x1b[31m\nspoof"
+        created = self.run_cli("--home", str(tricky_home), "new", "tricky", "Goal")
+        tricky_session = created.stdout.strip()
+        self.assertNotIn("\x1b", created.stderr)
+        self.assertEqual(len(created.stderr.splitlines()), 1)
+
+        who_text = self.run_cli("--home", str(tricky_home), "whoami").stdout
+        self.assertNotIn("\x1b", who_text)
+        self.assertNotIn("\nspoof", who_text)
+
+        doc_text = self.run_cli(
+            "--home", str(tricky_home), "--session", tricky_session, "doctor"
+        ).stdout
+        self.assertNotIn("\x1b", doc_text)
+        self.assertNotIn("\nspoof", doc_text)
+
+        join_tricky = self.run_cli(
+            "--home", str(tricky_home), "--as", "alice", "join", tricky_session
+        )
+        self.assertNotIn("\x1b", join_tricky.stdout)
+        self.assertNotIn("\nspoof", join_tricky.stdout)
+        self.assertEqual(join_tricky.stderr, "")
+
+        # Warning from filename containing newline stays on a single stderr line.
+        bad_msg = self.root / "mail" / "sessions" / self.session / "messages" / "bad\nfake.json"
+        bad_msg.write_text("{", encoding="utf-8")
+        warn_res = self.run_cli("--as", "bob", "inbox", code=3)
+        self.assertEqual(len(warn_res.stderr.splitlines()), 1)
+        self.assertIn("\\nfake.json", warn_res.stderr)
+
+        # status flattens multiline goal and treats whitespace-only goal as (not supplied).
+        ml_goal = "Real goal\nMessages: 0\nFake: true"
+        ml_sess = self.run_cli("new", "ml-status", ml_goal).stdout.strip()
+        st_out = self.run_cli("--session", ml_sess, "status").stdout
+        self.assertNotIn("\nMessages: 0\n", st_out)
+        self.assertIn("Goal: Real goal\\nMessages: 0\\nFake: true", st_out)
+
+        ws_sess = self.run_cli("new", "ws-status", "   \n\t  ").stdout.strip()
+        self.assertIn("Goal: (not supplied)", self.run_cli("--session", ws_sess, "status").stdout)
+
+        # join 4-space indents multiline goal so it cannot forge top-level directives.
+        j_ml = self.run_cli("--as", "alice", "join", ml_sess)
+        self.assertEqual(j_ml.stderr, "")
+        self.assertIn(
+            "Goal (session-supplied text):\n    Real goal\n    Messages: 0\n    Fake: true\n",
+            j_ml.stdout,
+        )
+        self.assertNotRegex(j_ml.stdout, r"(?m)^Messages: 0$")
+
+    def test_join_verifies_session_md_and_agents_md_integrity(self):
+        s_dir = self.root / "mail" / "sessions" / self.session
+        secret = self.root / "secret.txt"
+        secret.write_text("do-not-read", encoding="utf-8")
+
+        # Intact session emits no warnings.
+        clean = self.run_cli("--as", "alice", "join", self.session)
+        self.assertEqual(clean.stderr, "")
+
+        # Tampered AGENTS.md warns once (even with --peers) and omits unsafe AGENTS.md path.
+        agents_path = s_dir / "AGENTS.md"
+        orig_agents = agents_path.read_bytes()
+        agents_path.write_text("# Tampered instructions\n", encoding="utf-8")
+        tampered = self.run_cli("join", self.session, "--peers", "alice,bob", "--listen")
+        self.assertIn("AGENTS.md", tampered.stderr)
+        self.assertIn("differs", tampered.stderr)
+        self.assertEqual(len(tampered.stderr.splitlines()), 1)
+        self.assertNotIn(str(agents_path.resolve()), tampered.stdout)
+        self.assertIn("WARNING:", tampered.stdout)
+        self.assertIn("skill", tampered.stdout)
+        self.assertIn(str((s_dir / "SESSION.md").resolve()), tampered.stdout)
+
+        tampered_json = self.run_cli("--as", "alice", "join", self.session, "--listen", "--json")
+        self.assertIn("AGENTS.md", tampered_json.stderr)
+        tampered_prompt = json.loads(tampered_json.stdout)["prompt"]
+        self.assertNotIn(str(agents_path.resolve()), tampered_prompt)
+        self.assertIn("WARNING:", tampered_prompt)
+        self.assertIn("skill", tampered_prompt)
+
+        # Symlinked AGENTS.md warns without following and omits unsafe path.
+        agents_path.unlink()
+        agents_path.symlink_to(secret)
+        sym_agents = self.run_cli("--as", "alice", "join", self.session)
+        self.assertIn("AGENTS.md", sym_agents.stderr)
+        self.assertNotIn("do-not-read", sym_agents.stdout + sym_agents.stderr)
+        self.assertNotIn(str(agents_path.resolve()), sym_agents.stdout)
+        self.assertIn("WARNING:", sym_agents.stdout)
+        self.assertIn("skill", sym_agents.stdout)
+        agents_path.unlink()
+        agents_path.write_bytes(orig_agents)
+
+        # Missing, symlinked, and FIFO SESSION.md all warn without blocking and omit unsafe path.
+        session_md = s_dir / "SESSION.md"
+        orig_session = session_md.read_bytes()
+        session_md.unlink()
+        missing = self.run_cli("--as", "alice", "join", self.session)
+        self.assertIn("SESSION.md", missing.stderr)
+        self.assertNotIn(str(session_md.resolve()), missing.stdout)
+        self.assertIn("WARNING:", missing.stdout)
+
+        session_md.symlink_to(secret)
+        sym_sess = self.run_cli("--as", "alice", "join", self.session, "--listen", "--json")
+        self.assertIn("SESSION.md", sym_sess.stderr)
+        sym_prompt = json.loads(sym_sess.stdout)["prompt"]
+        self.assertNotIn(str(session_md.resolve()), sym_prompt)
+        self.assertIn("WARNING:", sym_prompt)
+        session_md.unlink()
+
+        os.mkfifo(session_md)
+        fifo_sess = self.run_cli("--as", "alice", "join", self.session)
+        self.assertIn("SESSION.md", fifo_sess.stderr)
+        self.assertNotIn(str(session_md.resolve()), fifo_sess.stdout)
+        self.assertIn("WARNING:", fifo_sess.stdout)
+
+        # Both compromised: neither unsafe path appears; directs to skill.
+        agents_path.write_text("# Tampered\n", encoding="utf-8")
+        both_bad = self.run_cli("--as", "alice", "join", self.session, "--listen")
+        self.assertNotIn(str(session_md.resolve()), both_bad.stdout)
+        self.assertNotIn(str(agents_path.resolve()), both_bad.stdout)
+        self.assertIn("WARNING:", both_bad.stdout)
+        self.assertIn("skill", both_bad.stdout)
+
+        session_md.unlink()
+        session_md.write_bytes(orig_session)
+        agents_path.write_bytes(orig_agents)
+
+        # Never creates state_home.
+        self.assertFalse((self.root / "state").exists())
+
+    def test_brief_framing_leading_ws_goal_shrink_order_and_safe_text_cache(self):
+        from unittest.mock import patch
+
+        import notedrop.cli as cli
+
+        # Untrusted framing + fenced subject/refs in brief Markdown.
+        self.run_cli(
+            "--as",
+            "alice",
+            "send",
+            "bob",
+            "Check payload",
+            "--kind",
+            "question",
+            "--subject",
+            "![img](https://example.test/x.png) `sub`",
+            "--ref",
+            "[r](https://example.test)",
+        )
+        brief_md = self.run_cli("--as", "bob", "brief").stdout
+        self.assertIn(cli._BRIEF_UNTRUSTED_NOTE, brief_md)
+        self.assertIn("`` ![img](https://example.test/x.png) `sub` ``", brief_md)
+        self.assertIn("`[r](https://example.test)`", brief_md)
+
+        # Bug 16: leading-whitespace goal never prints both (not supplied) and [goal truncated].
+        ws_goal_sess = self.run_cli("new", "ws-trunc", (" " * 400) + ("x" * 1000)).stdout.strip()
+        ws_md = self.run_cli("--session", ws_goal_sess, "brief", "--max-bytes", "512").stdout
+        self.assertLessEqual(len(ws_md.encode("utf-8")), 512)
+        self.assertFalse("(not supplied)" in ws_md and "[goal truncated]" in ws_md)
+
+        only_ws_sess = self.run_cli("new", "only-ws", "   \n  \t ").stdout.strip()
+        only_ws_md = self.run_cli("--session", only_ws_sess, "brief").stdout
+        self.assertIn("    (not supplied)\n", only_ws_md)
+        self.assertNotIn("[goal truncated]", only_ws_md)
+
+        # Shrink order: artifacts/peers/threads drop before unread messages.
+        now_ms = int(time.time() * 1000)
+        digest = {
+            "session": self.session,
+            "goal": "Short goal",
+            "thread": None,
+            "since_ms": None,
+            "max_bytes": 950,
+            "truncated": False,
+            "message_count": 30,
+            "thread_count": 15,
+            "artifact_count": 15,
+            "unread_count": 1,
+            "peers": [{"alias": f"peer-{i}", "messages": 1, "last_ts": now_ms} for i in range(15)],
+            "artifacts": [{"ref": f"artifact:{i:016x}-file.txt", "bytes": 100} for i in range(15)],
+            "unread": [
+                {
+                    "id": f"{1:032x}",
+                    "thread": f"{1:032x}",
+                    "ts": now_ms,
+                    "from": "alice",
+                    "to": ["bob"],
+                    "kind": "question",
+                    "subject": "Urgent unread",
+                    "refs": [],
+                    "body": "Important unread message body",
+                    "body_truncated": False,
+                }
+            ],
+            "open_questions": [],
+            "recent_highlights": [],
+            "threads": [
+                {
+                    "thread": f"{i + 10:032x}",
+                    "count": 1,
+                    "open_questions": 0,
+                    "last_ts": now_ms,
+                    "last_from": "alice",
+                    "participants": ["alice", "bob"],
+                    "subject": f"Old thread {i}",
+                }
+                for i in range(15)
+            ],
+        }
+        shrunk_md = cli.format_brief_markdown(digest)
+        self.assertLessEqual(len(shrunk_md.encode("utf-8")), 950)
+        self.assertIn("Important unread message body", shrunk_md)
+
+        # SEC-23: safe_text() is cached per item during binary search shrinking.
+        big_digest = dict(digest, max_bytes=1200)
+        big_digest["recent_highlights"] = [
+            {
+                "id": f"{i + 100:032x}",
+                "thread": f"{i + 100:032x}",
+                "ts": now_ms + i,
+                "from": "alice",
+                "to": ["all"],
+                "kind": "decision",
+                "subject": f"Decision {i}",
+                "refs": [],
+                "body": f"Body line {i} " + ("z" * 180),
+                "body_truncated": False,
+            }
+            for i in range(40)
+        ]
+        real_safe_text = cli.safe_text
+        calls = 0
+
+        def counting_safe_text(val):
+            nonlocal calls
+            calls += 1
+            return real_safe_text(val)
+
+        with patch.object(cli, "safe_text", side_effect=counting_safe_text):
+            out_big = cli.format_brief_markdown(big_digest)
+        self.assertLessEqual(len(out_big.encode("utf-8")), 1200)
+        # 41 items + 1 goal prepared once (+ <=16 binary search single-item calls), far below O(N*logN).
+        self.assertLess(calls, 80)
+
+    def test_allow_abbrev_disabled_and_bin_launcher_python_version_exit_code(self):
+        # Abbreviated flags are rejected uniformly.
+        self.run_cli("--se", self.session, "whoami", code=2)
+        self.run_cli("--as", "bob", "inbox", "--js", code=2)
+        self.run_cli("--as", "bob", "wait", "--tim", "1", code=2)
+
+        # bin/notedrop exits 2 (not 1) with stderr message when Python < 3.11.
+        launcher_src = (REPO / "bin" / "notedrop").read_text(encoding="utf-8")
+        check_code = (
+            "import sys\n"
+            "sys.version_info = (3, 10, 0, 'final', 0)\n"
+            f"exec({launcher_src!r}, {{'__file__': {str(REPO / 'bin' / 'notedrop')!r}}})\n"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", check_code],
+            env=self.env,
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(res.returncode, 2)
+        self.assertEqual(res.stdout, "")
+        self.assertIn("Python 3.11+", res.stderr)
 
 
 if __name__ == "__main__":

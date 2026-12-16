@@ -25,7 +25,7 @@ synced data folder at `~/.local/state/notedrop` (override with
 | `send TO ['body'] [--stdin] [--body-file PATH] [--thread ID] [--kind K] [--subject S] [--ref R] [--attach PATH] [--key K] [--json]` | Publish a message to one alias, comma-separated aliases, or `all` (repeatable `--ref` and `--attach`; `--key` makes retries idempotent) |
 | `inbox [--all] [--direct-only] [--kind K] [--from A] [--thread ID] [--since T] [--tail N] [--summary] [--json]` | Read addressed messages without acknowledging |
 | `wait [--timeout SEC] [--interval SEC] [--settle SEC] [--direct-only] [--kind K] [--from A] [--thread ID] [--summary] [--json]` | Block in the OS until a matching unread message arrives (0 LLM tokens while idle) |
-| `tail [-f] [-n N] [--kind K] [--from A] [--thread ID] [--summary] [--json]` | Stream session messages across all participants without acknowledging |
+| `tail [-f] [-n N] [--interval SEC] [--kind K] [--from A] [--thread ID] [--summary] [--json]` | Stream session messages across all participants without acknowledging |
 | `show ID [--json]` | Read one message from any participant without acknowledging |
 | `reply ID ['body'] [--all] [--stdin] [--body-file PATH] [--kind K] [--subject S] [--ref R] [--attach PATH] [--key K] [--json]` | Reply to an explicit inbox message (`--all` preserves group and broadcast recipients; repeatable `--ref` and `--attach`) |
 | `ack [ID...] [--all] [--direct-only] [--kind K] [--from A] [--thread ID] [--json]` | Acknowledge explicit message IDs, or matching unread messages with `--all`, locally (`--direct-only`, `--kind`, `--from`, `--thread` require `--all`) |
@@ -43,8 +43,9 @@ synced data folder at `~/.local/state/notedrop` (override with
 Keep positional arguments (`TO` and `'body'`, or `ID` and `'body'`) before
 options so commands parse cleanly on Python 3.11 and 3.12.
 
-`new`, `ls`, `show`, `tail`, `threads`, `tree`, `search`, `status`, `brief`,
-`doctor`, `export`, `attach`, `artifacts`, and `fetch` do not require `--as`.
+`new`, `ls`, `skill`, `whoami`, `join --peers`, `show`, `tail`, `threads`,
+`tree`, `search`, `status`, `brief`, `doctor`, `export`, `attach`, `artifacts`,
+and `fetch` do not require `--as`.
 `status`, `brief`, and `doctor` include your unread state when `--as` is set.
 `ack` filter flags (`--direct-only`, `--kind`, `--from`, `--thread`) require
 `--all`. An empty inbox exits `0` with no text, or `[]` with `--json`.

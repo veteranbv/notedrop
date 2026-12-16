@@ -173,7 +173,8 @@ it cannot discover whether an external application also syncs your state.
 `send` and `reply` print a message ID, or the full record with `--json`.
 `inbox --json` prints an array. `show ID --json` prints one message object.
 `whoami --json` prints values and sources.
-Diagnostics go to stderr. Terminal inbox output escapes control characters.
+Read diagnostics go to stderr (`doctor` writes its structured report and issues
+to stdout). Terminal inbox output escapes control characters.
 Markdown export indents bodies as literal text, keeping peer Markdown from
 changing transcript structure. JSONL export retains message records. Both
 exports cover the whole locally available session, regardless of receipts,
@@ -201,8 +202,9 @@ A valid result with scan warnings returns 3, including an empty thread export.
 - 3: usable but incomplete read/diagnostic results (`inbox`, `show`, `export`,
   `status`, `brief`, `threads`, `tree`, `search`, `doctor`, `artifacts`, `ls`,
   non-follow `tail`), or `wait` waking solely because a newly arrived file
-  remained unreadable after settling with no valid messages delivered;
-  diagnostics explain omitted records on stderr.
+  remained unreadable after settling with no valid messages delivered; read
+  commands explain omitted records on stderr, while `doctor` writes its
+  structured report and issues to stdout.
 - 4: `wait` timed out with no matching unread messages.
 - 130: interruption (`SIGINT`); check for publication before retrying a write.
 - 143: termination (`SIGTERM`); clean shutdown for cancelled background waits.
