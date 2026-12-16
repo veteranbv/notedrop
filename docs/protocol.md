@@ -13,7 +13,7 @@ documented format. The CLI creates files; it does not migrate or repair them.
   messages/
     <32-hex-message-id>.json
   artifacts/                      # created on demand by `attach`
-    <16-hex-sha256>-<safe-name>
+    <64-hex-sha256>-<safe-name>   # legacy <16-hex-sha256>-<safe-name> readable read-only
 ```
 
 The prefix uses local time, and the random suffix reduces cross-machine name
@@ -35,13 +35,14 @@ deliverable and success criteria. Record subsequent decisions in messages.
 
 ## Message
 
-The CLI publishes schema `v: 2` messages and preserves read-only compatibility
-with existing `v: 1` messages (string `to`, omitting `kind`, `subject`, and
-`refs`) without ever rewriting published files.
+The CLI publishes schema `v: 3` messages (requiring notedrop `0.4.0+` to read)
+and preserves read-only compatibility with existing `v: 1` (string `to`,
+omitting `kind`, `subject`, `refs`, and `meta`) and `v: 2` (omitting `meta`)
+messages without ever rewriting published files.
 
 ```json
 {
-  "v": 2,
+  "v": 3,
   "id": "0195012345677abc8def0123456789ab",
   "session": "20260101-1200-demo-collab-1a2b3c4d",
   "ts": 1767268800000,
@@ -52,6 +53,7 @@ with existing `v: 1` messages (string `to`, omitting `kind`, `subject`, and
   "kind": "question",
   "subject": "Compare discovery and client findings",
   "refs": ["src/client.py@a1b2c3d"],
+  "meta": {"phase": "review", "task": "client-audit"},
   "body": "What worked, and where is the evidence?"
 }
 ```
@@ -77,7 +79,10 @@ prevent impersonation outside the CLI.
 `kind` is one of `note`, `question`, `handoff`, `decision`, `blocker`, or
 `closeout`. `subject` is `null` or a nonblank single-line UTF-8 string of at
 most 200 bytes. `refs` is a list of 0 to 32 nonblank single-line UTF-8 strings
-of at most 512 bytes each.
+of at most 512 bytes each. `meta` is a JSON object mapping 0 to 16 keys
+matching `^[a-z][a-z0-9._-]{0,63}$` to nonblank single-line UTF-8 string values
+of at most 256 bytes each, stored with keys sorted deterministically (`{}` when
+no metadata is supplied).
 
 Bodies must be nonblank and at most 65,536 UTF-8 bytes. Stdin (`--stdin`) and
 `--body-file PATH` preserve newlines; specify one explicitly (or pass a body
@@ -90,15 +95,19 @@ Readers inspect all other `.json` files, including provider-renamed copies.
 Identical validated records with one ID (including retries that match on every
 field except `ts`) appear once, deduplicated deterministically by keeping the
 earliest `ts`. If records disagree on schema version or any field other than
-`ts` under the same ID, that ID is excluded and a diagnostic is emitted. Invalid
+`ts` under the same ID, that ID is excluded and a diagnostic listing the
+conflicting filenames is emitted. Invalid
 files remain untouched and are retried on the next invocation. A snapshot
 with skipped records returns exit code 3 while retaining valid output.
 
 ## Artifacts
 
 `attach PATH` publishes an immutable, content-addressed regular file under
-`sessions/<session>/artifacts/<sha256[:16]>-<safe-name>` (at most 5 MiB) using
-the same exclusive atomic publication as messages. Re-attaching identical bytes
+`sessions/<session>/artifacts/<sha256>-<safe-name>` (full 64-hex SHA-256 digest
+and lowercased sanitized basename, at most 5 MiB) using the same exclusive
+atomic publication as messages. Existing legacy 16-hex artifacts remain readable
+and listable without migration; `fetch` verifies the full 64-hex digest on new
+artifacts and the 16-hex prefix on legacy ones. Re-attaching identical bytes
 under the same sanitized name is idempotent. `send --attach PATH` and
 `reply --attach PATH` publish immutable artifacts using the same `attach`
 contract and append their `artifact:...` references to `refs`. `artifacts` lists
@@ -126,10 +135,13 @@ name, a NUL byte, the sender, a NUL byte, and the key. It checks validated
 records by ID across the messages directory (including provider-renamed
 copies) before publishing. If that message already exists with identical
 content fields (`from`, `to`, `thread`, `in_reply_to`, `kind`, `subject`,
-`refs`, `body`), the CLI returns the existing record idempotently; if two
-identical retries publish copies differing only in `ts`, readers deduplicate
-them deterministically by earliest `ts`. If the key was reused for different
-content or refers to a conflicted ID, the CLI fails with exit code `2`.
+`refs`, `meta`, `body`), including pre-0.4.0 records with legacy 16-hex or
+raw-case attachment refs and `v: 2` records when `meta` is empty, the CLI
+returns the existing record idempotently without modifying published files; if
+two identical retries publish copies differing only in `ts`, readers
+deduplicate them deterministically by earliest `ts`. If the key was reused for
+different content or refers to a conflicted ID, the CLI fails with exit code
+`2`.
 
 Directory descriptors and `O_NOFOLLOW` prevent following symlinks beneath
 configured data and state roots. Regular-file checks and nonblocking opens
@@ -205,7 +217,10 @@ A valid result with scan warnings returns 3, including an empty thread export.
   remained unreadable after settling with no valid messages delivered; read
   commands explain omitted records on stderr, while `doctor` writes its
   structured report and issues to stdout.
-- 4: `wait` timed out with no matching unread messages.
+- 4: `wait` timed out with no matching unread messages, or timed out before
+  every peer listed in `--expect` delivered an unread message (when `--expect`
+  is used, any partial unread messages that arrived are still written to stdout
+  and missing peers are reported on stderr).
 - 130: interruption (`SIGINT`); check for publication before retrying a write.
 - 143: termination (`SIGTERM`); clean shutdown for cancelled background waits.
 

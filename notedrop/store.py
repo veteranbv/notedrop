@@ -33,6 +33,8 @@ BODY_LIMIT = 64 * 1024
 SUBJECT_LIMIT = 200
 REF_LIMIT_COUNT = 32
 REF_LIMIT_BYTES = 512
+META_LIMIT_COUNT = 16
+META_VALUE_LIMIT = 256
 RECIPIENT_LIMIT = 64
 ARTIFACT_LIMIT = 5 * 1024 * 1024
 KEY_LIMIT = 128
@@ -46,7 +48,8 @@ SLUG = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?\Z")
 ALIAS = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
 SESSION = re.compile(r"\d{8}-\d{4}-[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?-[0-9a-f]{8}\Z")
 ID = re.compile(r"[0-9a-f]{32}\Z")
-ARTIFACT_NAME = re.compile(r"[0-9a-f]{16}-[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+META_KEY = re.compile(r"[a-z][a-z0-9._-]{0,63}\Z")
+ARTIFACT_NAME = re.compile(r"(?:[0-9a-f]{64}|[0-9a-f]{16})-[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 SINGLE_LINE_FORBIDDEN = re.compile(r"[\n\r\x00\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
 
 KINDS = ("note", "question", "handoff", "decision", "blocker", "closeout")
@@ -56,6 +59,7 @@ HIGHLIGHT_KINDS = frozenset({"decision", "handoff", "closeout"})
 
 FIELDS_V1 = {"v", "id", "session", "ts", "from", "to", "thread", "in_reply_to", "body"}
 FIELDS_V2 = FIELDS_V1 | {"kind", "subject", "refs"}
+FIELDS_V3 = FIELDS_V2 | {"meta"}
 
 
 def _current_timestamp_ms() -> int:
@@ -108,6 +112,10 @@ def message_subject(message) -> str | None:
 
 def message_refs(message) -> list[str]:
     return list(message.get("refs", ()))
+
+
+def message_meta(message) -> dict[str, str]:
+    return dict(message.get("meta", {}))
 
 
 _UUID7_LOCK = threading.Lock()
@@ -173,6 +181,35 @@ def recipients(value):
     return result
 
 
+def expect_peers(value):
+    """Validate and normalize --expect peer aliases (string or sequence of comma-separated strings)."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        raw_items = [value]
+    elif isinstance(value, (list, tuple)):
+        raw_items = list(value)
+    else:
+        raise Error("--expect must be a non-empty list of aliases")
+    if not raw_items:
+        raise Error(f"--expect must contain 1 to {RECIPIENT_LIMIT} aliases")
+    items = []
+    for entry in raw_items:
+        if not isinstance(entry, str):
+            raise Error("--expect must contain alias strings")
+        items.extend(part.strip() for part in entry.split(","))
+    if not items or len(items) > RECIPIENT_LIMIT:
+        raise Error(f"--expect must contain 1 to {RECIPIENT_LIMIT} aliases")
+    result = []
+    seen = set()
+    for item in items:
+        validated = alias(item)
+        if validated not in seen:
+            seen.add(validated)
+            result.append(validated)
+    return result
+
+
 def kind_value(value):
     if not isinstance(value, str) or value not in KIND_SET:
         raise Error(f"Invalid message kind {value!r}; expected one of: {', '.join(KINDS)}")
@@ -218,6 +255,32 @@ def refs_list(value):
     return result
 
 
+def meta_dict(value) -> dict[str, str]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise Error("Meta must be an object mapping string keys to string values")
+    if len(value) > META_LIMIT_COUNT:
+        raise Error(f"At most {META_LIMIT_COUNT} meta entries are allowed per message")
+    result = {}
+    for key, item in value.items():
+        checked(key, META_KEY, "meta key")
+        if not isinstance(item, str):
+            raise Error(f"Meta value for {key!r} must be text")
+        if SINGLE_LINE_FORBIDDEN.search(item):
+            raise Error(f"Meta value for {key!r} must be a single line without null bytes")
+        try:
+            size = len(item.encode("utf-8"))
+        except UnicodeError as exc:
+            raise Error(f"Meta value for {key!r} must be valid UTF-8 text") from exc
+        if not item.strip() or size > META_VALUE_LIMIT:
+            raise Error(
+                f"Meta value for {key!r} must be nonblank and at most {META_VALUE_LIMIT} UTF-8 bytes"
+            )
+        result[key] = item
+    return dict(sorted(result.items()))
+
+
 def body_text(body):
     if not isinstance(body, str):
         raise Error("Message body must be text")
@@ -253,15 +316,20 @@ def deterministic_key_id(session: str, sender: str, key: str) -> str:
 
 def validate_message(message, session):
     if not isinstance(message, dict) or "v" not in message:
-        raise Error("Message fields do not match schema v1 or v2")
+        raise Error("Message fields do not match schema v1, v2, or v3")
     version = message["v"]
-    if type(version) is not int or version not in (1, 2):
-        if type(version) is int and version > 2:
+    if type(version) is not int or version not in (1, 2, 3):
+        if type(version) is int and version > 3:
             raise Error(
                 f"Unsupported message schema version {version}; upgrade notedrop to read it"
             )
         raise Error("Unsupported message schema version")
-    expected_fields = FIELDS_V1 if version == 1 else FIELDS_V2
+    if version == 1:
+        expected_fields = FIELDS_V1
+    elif version == 2:
+        expected_fields = FIELDS_V2
+    else:
+        expected_fields = FIELDS_V3
     if set(message) != expected_fields:
         raise Error(f"Message fields do not match schema v{version}")
     checked(message["id"], ID, "message ID")
@@ -283,6 +351,10 @@ def validate_message(message, session):
         if not isinstance(message["refs"], list):
             raise Error("Message 'refs' field must be a list")
         refs_list(message["refs"])
+        if version == 3:
+            if not isinstance(message["meta"], dict):
+                raise Error("Message 'meta' field must be an object")
+            meta_dict(message["meta"])
     checked(message["thread"], ID, "thread ID")
     if message["in_reply_to"] is not None:
         checked(message["in_reply_to"], ID, "parent message ID")
@@ -319,20 +391,50 @@ def _prepare_artifact(source_path) -> tuple[str, str, bytes]:
     data = read_regular_file(src, ARTIFACT_LIMIT)
     digest = hashlib.sha256(data).hexdigest()
     safe_name = _sanitize_artifact_basename(src.name)
-    artifact_name = f"{digest[:16]}-{safe_name}"
+    artifact_name = f"{digest}-{safe_name}"
     checked(artifact_name, ARTIFACT_NAME, "artifact name")
     return artifact_name, digest, data
 
 
-def _legacy_artifact_name(source_path, digest: str) -> str:
-    safe_name = _sanitize_artifact_basename(Path(source_path).name, lowercase=False)
-    artifact_name = f"{digest[:16]}-{safe_name}"
-    checked(artifact_name, ARTIFACT_NAME, "artifact name")
-    return artifact_name
+def _legacy_v2_attachment_ref_variants(source_path, digest: str) -> frozenset[str]:
+    lower_name = _sanitize_artifact_basename(Path(source_path).name, lowercase=True)
+    raw_name = _sanitize_artifact_basename(Path(source_path).name, lowercase=False)
+    names = {
+        f"{digest[:16]}-{lower_name}",
+        f"{digest[:16]}-{raw_name}",
+    }
+    return frozenset(f"artifact:{name}" for name in names)
+
+
+def _refs_match_variants(
+    existing_refs: list[str],
+    validated_refs: list[str],
+    attachment_variants: list[frozenset[str]],
+) -> bool:
+    base = list(dict.fromkeys(validated_refs))
+    if len(existing_refs) < len(base) or existing_refs[: len(base)] != base:
+        return False
+    if len(existing_refs) != len(set(existing_refs)):
+        return False
+    n_att = len(attachment_variants)
+    total = len(existing_refs)
+    reachable = {len(base)}
+    for i in range(n_att):
+        variants = attachment_variants[i]
+        next_reachable = set()
+        for pos in reachable:
+            if variants & set(existing_refs[:pos]):
+                next_reachable.add(pos)
+            if pos < total and existing_refs[pos] in variants:
+                next_reachable.add(pos + 1)
+        if not next_reachable:
+            return False
+        reachable = next_reachable
+    return total in reachable
 
 
 def _brief_item(message: dict) -> dict:
-    return {
+    item = {
         "id": message["id"],
         "thread": message["thread"],
         "ts": message["ts"],
@@ -344,6 +446,26 @@ def _brief_item(message: dict) -> dict:
         "body": message["body"],
         "body_truncated": False,
     }
+    msg_meta = message_meta(message)
+    if msg_meta:
+        item["meta"] = msg_meta
+    return item
+
+
+def _status_item(message: dict) -> dict:
+    item = {
+        "id": message["id"],
+        "thread": message["thread"],
+        "ts": message["ts"],
+        "from": message["from"],
+        "to": message_recipients(message),
+        "kind": message_kind(message),
+        "subject": message_subject(message) or message["body"].strip().splitlines()[0][:80],
+    }
+    msg_meta = message_meta(message)
+    if msg_meta:
+        item["meta"] = msg_meta
+    return item
 
 
 def _json_size(payload: dict) -> int:
@@ -611,7 +733,8 @@ class Store:
                 else:
                     by_id[message_id] = message
         for message_id in sorted(conflicts):
-            warning = f"Conflicting contents for message {message_id}; excluded"
+            filenames = ", ".join(repr(name) for name in sorted(files_by_id[message_id]))
+            warning = f"Conflicting contents for message {message_id} ({filenames}); excluded"
             result.warnings.append(warning)
             warning_files.setdefault(warning, set()).update(files_by_id.get(message_id, ()))
         result.conflicts = frozenset(conflicts)
@@ -729,6 +852,7 @@ class Store:
         refs=None,
         key=None,
         attachments=None,
+        meta=None,
         *,
         existing_snap=None,
     ):
@@ -740,6 +864,7 @@ class Store:
         validated_kind = kind_value(kind)
         validated_subject = subject_text(subject)
         validated_refs = refs_list(refs)
+        validated_meta = meta_dict(meta)
         validated_key = idempotency_key(key)
         if thread is not None:
             checked(thread, ID, "thread ID")
@@ -760,11 +885,11 @@ class Store:
         _current_timestamp_ms()
 
         prepared_attachments = [_prepare_artifact(path) for path in attachment_paths]
-        legacy_attachment_refs = [
-            f"artifact:{_legacy_artifact_name(path, digest)}"
+        prepared_attachments = self._precheck_artifacts(session, prepared_attachments)
+        legacy_v2_variants = [
+            _legacy_v2_attachment_ref_variants(path, digest)
             for path, (_, digest, _) in zip(attachment_paths, prepared_attachments, strict=True)
         ]
-        prepared_attachments = self._precheck_artifacts(session, prepared_attachments)
         seen_artifacts: dict[str, str] = {}
         unique_attachments: list[tuple[str, str, bytes]] = []
         for name, digest, data in prepared_attachments:
@@ -782,14 +907,13 @@ class Store:
             )
         )
         combined_refs = refs_list(deduped_refs)
-        legacy_deduped_refs = list(dict.fromkeys(list(validated_refs) + legacy_attachment_refs))
-        allowed_refs = (
-            (combined_refs, legacy_deduped_refs)
-            if legacy_deduped_refs != combined_refs and len(legacy_deduped_refs) <= REF_LIMIT_COUNT
-            else (combined_refs,)
-        )
 
         def _same_keyed_payload(existing, candidate):
+            existing_refs = message_refs(existing)
+            if existing["v"] == 2 and legacy_v2_variants:
+                refs_equal = _refs_match_variants(existing_refs, validated_refs, legacy_v2_variants)
+            else:
+                refs_equal = existing_refs == combined_refs
             return (
                 existing["from"] == candidate["from"]
                 and message_recipients(existing) == candidate["to"]
@@ -797,7 +921,8 @@ class Store:
                 and existing["in_reply_to"] == candidate["in_reply_to"]
                 and message_kind(existing) == candidate["kind"]
                 and message_subject(existing) == candidate["subject"]
-                and message_refs(existing) in allowed_refs
+                and refs_equal
+                and message_meta(existing) == message_meta(candidate)
                 and existing["body"] == candidate["body"]
             )
 
@@ -816,6 +941,7 @@ class Store:
                 "kind": validated_kind,
                 "subject": validated_subject,
                 "refs": combined_refs,
+                "meta": validated_meta,
                 "body": body,
             }
             if existing_snap is None:
@@ -877,7 +1003,7 @@ class Store:
                         raise Error("Message cannot reply to itself")
                     continue
                 message = {
-                    "v": 2,
+                    "v": 3,
                     "id": message_id,
                     "session": session,
                     "ts": ts_ms,
@@ -888,6 +1014,7 @@ class Store:
                     "kind": validated_kind,
                     "subject": validated_subject,
                     "refs": combined_refs,
+                    "meta": validated_meta,
                     "body": body,
                 }
                 try:
@@ -950,6 +1077,7 @@ class Store:
         refs=None,
         key=None,
         attachments=None,
+        meta=None,
     ):
         message, _ = self.send_with_warnings(
             session,
@@ -963,6 +1091,7 @@ class Store:
             refs=refs,
             key=key,
             attachments=attachments,
+            meta=meta,
         )
         return message
 
@@ -975,7 +1104,7 @@ class Store:
 
     @staticmethod
     def filter_messages(
-        messages, *, kinds=None, sender=None, thread=None, since_ms=None, tail=None
+        messages, *, kinds=None, sender=None, thread=None, meta=None, since_ms=None, tail=None
     ):
         result = messages
         if kinds is not None:
@@ -987,6 +1116,15 @@ class Store:
         if thread is not None:
             checked(thread, ID, "thread ID")
             result = [m for m in result if m["thread"] == thread]
+        if meta is not None:
+            required_meta = meta_dict(meta)
+            if required_meta:
+                result = [
+                    m
+                    for m in result
+                    if (m_meta := message_meta(m))
+                    and all(m_meta.get(k) == v for k, v in required_meta.items())
+                ]
         if since_ms is not None:
             result = [m for m in result if m["ts"] >= since_ms]
         if tail is not None:
@@ -1035,16 +1173,23 @@ class Store:
         kinds=None,
         sender=None,
         thread=None,
+        meta=None,
         since_ms=None,
         tail=None,
     ):
         if tail is not None and tail < 0:
             raise Error("Tail count must be non-negative")
+        meta_filter = meta_dict(meta) if meta is not None else None
         self._receipt_parts(session, reader)
         result = self.scan(session)
         addressed = [m for m in result.messages if self.addressed(m, reader, direct_only)]
         addressed = self.filter_messages(
-            addressed, kinds=kinds, sender=sender, thread=thread, since_ms=since_ms
+            addressed,
+            kinds=kinds,
+            sender=sender,
+            thread=thread,
+            meta=meta_filter,
+            since_ms=since_ms,
         )
         if all_messages:
             result.messages = self.filter_messages(addressed, tail=tail)
@@ -1067,8 +1212,10 @@ class Store:
         kinds=None,
         sender=None,
         thread=None,
+        meta=None,
+        expect=None,
     ):
-        """Block until a matching unread message arrives, or until timeout expires."""
+        """Block until a matching unread message (or peer quorum) arrives, or timeout expires."""
         if (
             isinstance(timeout, bool)
             or not isinstance(timeout, (int, float))
@@ -1099,11 +1246,16 @@ class Store:
             alias(sender)
         if thread is not None:
             checked(thread, ID, "thread ID")
+        meta_filter = meta_dict(meta) if meta is not None else None
+        expect_list = expect_peers(expect)
+        if expect_list is not None and sender is not None:
+            raise Error("Cannot combine --expect with --from")
+        expect_set = frozenset(expect_list) if expect_list is not None else None
 
         deadline = None if timeout == 0 else time.monotonic() + timeout
 
         def _read_inbox():
-            return self.inbox(
+            snap = self.inbox(
                 session,
                 reader,
                 all_messages=False,
@@ -1111,7 +1263,16 @@ class Store:
                 kinds=kinds,
                 sender=sender,
                 thread=thread,
+                meta=meta_filter,
             )
+            if expect_set is not None:
+                snap.messages = [m for m in snap.messages if m["from"] in expect_set]
+            return snap
+
+        def _quorum_met(messages):
+            if expect_set is None:
+                return bool(messages)
+            return expect_set.issubset({m["from"] for m in messages})
 
         def _warning_entries(fp, warning_files):
             return frozenset(entry for entry in fp if entry[0] in warning_files)
@@ -1127,14 +1288,16 @@ class Store:
             return True
 
         fingerprint, result = self.baseline_and_read(session, _read_inbox)
-        if result.messages:
+        if _quorum_met(result.messages):
             return result, False
         known_warnings = set(result.warnings)
 
         def _final_timeout_check():
             final = _read_inbox()
-            if final.messages:
+            if _quorum_met(final.messages):
                 return final, False
+            if expect_set is not None:
+                return Snapshot(messages=final.messages, warnings=final.warnings), True
             return Snapshot(messages=[], warnings=final.warnings), True
 
         consecutive_empty = 0
@@ -1153,7 +1316,7 @@ class Store:
             # Check newly arrived files; settle before treating a new warning as unreadable.
             for attempt in range(3):
                 result = _read_inbox()
-                if result.messages:
+                if _quorum_met(result.messages):
                     if settle > 0:
                         wait_settle = settle
                         if deadline is not None:
@@ -1162,7 +1325,7 @@ class Store:
                             time.sleep(wait_settle)
                         fingerprint = self.messages_fingerprint(session)
                         result = _read_inbox()
-                    if result.messages:
+                    if _quorum_met(result.messages):
                         return result, False
                     # Fall through to check whether post-settle warnings are new (never swallow).
 
@@ -1202,7 +1365,7 @@ class Store:
 
                 fingerprint = after_settle
                 result = _read_inbox()
-                if result.messages:
+                if _quorum_met(result.messages):
                     return result, False
                 still_new = [w for w in result.warnings if w not in known_warnings]
                 if still_new and any(w in before_new for w in still_new):
@@ -1280,12 +1443,16 @@ class Store:
         kinds=None,
         sender=None,
         thread=None,
+        meta=None,
     ):
         """Explicitly acknowledge all currently unread messages matching filters."""
+        meta_filter = meta_dict(meta) if meta is not None else None
         parts = self._receipt_parts(session, reader)
         result = self.scan(session)
         addressed = [m for m in result.messages if self.addressed(m, reader, direct_only)]
-        addressed = self.filter_messages(addressed, kinds=kinds, sender=sender, thread=thread)
+        addressed = self.filter_messages(
+            addressed, kinds=kinds, sender=sender, thread=thread, meta=meta_filter
+        )
         seen, invalid_ids, receipt_warnings = self._read_receipt_state(session, reader, addressed)
         warnings = list(result.warnings)
         warnings.extend(receipt_warnings)
@@ -1308,6 +1475,7 @@ class Store:
         refs=None,
         key=None,
         attachments=None,
+        meta=None,
     ):
         checked(message_id, ID, "message ID")
         result = self.scan(session)
@@ -1340,6 +1508,7 @@ class Store:
             refs=refs,
             key=key,
             attachments=attachments,
+            meta=meta,
             existing_snap=result,
         )
 
@@ -1408,11 +1577,19 @@ class Store:
                     entry["last_ts"] = m["ts"]
         return sorted(peers.values(), key=lambda p: (-p["last_ts"], p["alias"]))
 
-    def status(self, session, reader=None):
-        """Compute a read-only session digest for fast context recovery."""
+    def status(self, session, reader=None, *, thread=None):
+        """Compute a read-only session (or thread-scoped) digest for fast context recovery."""
+        if thread is not None:
+            checked(thread, ID, "thread ID")
+        if reader is not None:
+            alias(reader)
         record = self.metadata(session)
         snapshot = self.scan(session)
-        messages = snapshot.messages
+        messages = (
+            [m for m in snapshot.messages if m["thread"] == thread]
+            if thread is not None
+            else snapshot.messages
+        )
         warnings = list(snapshot.warnings)
         replied_ids = {
             m["in_reply_to"]
@@ -1423,32 +1600,12 @@ class Store:
         peer_list = self._peer_summaries(messages)
 
         open_items = [
-            {
-                "id": m["id"],
-                "thread": m["thread"],
-                "ts": m["ts"],
-                "from": m["from"],
-                "to": message_recipients(m),
-                "kind": message_kind(m),
-                "subject": message_subject(m) or m["body"].strip().splitlines()[0][:80],
-            }
+            _status_item(m)
             for m in messages
             if message_kind(m) in OPEN_KINDS and m["id"] not in replied_ids
         ]
 
-        highlights = [
-            {
-                "id": m["id"],
-                "thread": m["thread"],
-                "ts": m["ts"],
-                "from": m["from"],
-                "to": message_recipients(m),
-                "kind": message_kind(m),
-                "subject": message_subject(m) or m["body"].strip().splitlines()[0][:80],
-            }
-            for m in messages
-            if message_kind(m) in HIGHLIGHT_KINDS
-        ][-5:]
+        highlights = [_status_item(m) for m in messages if message_kind(m) in HIGHLIGHT_KINDS][-5:]
 
         unread = None
         if reader is not None:
@@ -1461,19 +1618,29 @@ class Store:
 
         artifact_list, artifact_warnings = self.artifacts(session)
         warnings.extend(artifact_warnings)
+        if thread is not None:
+            valid_refs = {a["ref"] for a in artifact_list}
+            artifact_count = len(
+                {ref for m in messages for ref in message_refs(m) if ref in valid_refs}
+            )
+        else:
+            artifact_count = len(artifact_list)
 
-        return {
+        digest = {
             "session": session,
             "goal": record["goal"],
             "created": record["created"],
             "message_count": len(messages),
             "thread_count": len({m["thread"] for m in messages}),
-            "artifact_count": len(artifact_list),
+            "artifact_count": artifact_count,
             "unread_count": unread,
             "peers": peer_list,
             "open_questions": open_items,
             "recent_highlights": highlights,
-        }, warnings
+        }
+        if thread is not None:
+            digest["thread"] = thread
+        return digest, warnings
 
     def brief(
         self,
@@ -1605,8 +1772,8 @@ class Store:
         except FileNotFoundError:
             raise Error(f"Artifact not found: {clean!r}") from None
         expected_prefix = clean.split("-", 1)[0]
-        actual_prefix = hashlib.sha256(data).hexdigest()[:16]
-        if actual_prefix != expected_prefix:
+        actual_digest = hashlib.sha256(data).hexdigest()
+        if not actual_digest.startswith(expected_prefix):
             raise Error(
                 f"Artifact {clean!r} failed digest verification; file may be truncated or corrupted"
             )
@@ -1622,14 +1789,16 @@ class Store:
         kinds=None,
         sender=None,
         thread=None,
+        meta=None,
         since_ms=None,
         tail=None,
     ):
-        """Search message subjects, bodies, and refs without acknowledging."""
+        """Search message subjects, bodies, refs, and meta without acknowledging."""
         if tail is not None and tail < 0:
             raise Error("Tail count must be non-negative")
         if not isinstance(query, str) or not query:
             raise Error("Search query must be non-empty")
+        meta_filter = meta_dict(meta) if meta is not None else None
         flags = 0 if case_sensitive else re.IGNORECASE
         if regex:
             if len(query) > REGEX_PATTERN_LIMIT:
@@ -1653,7 +1822,12 @@ class Store:
 
         snapshot = self.scan(session)
         candidates = self.filter_messages(
-            snapshot.messages, kinds=kinds, sender=sender, thread=thread, since_ms=since_ms
+            snapshot.messages,
+            kinds=kinds,
+            sender=sender,
+            thread=thread,
+            meta=meta_filter,
+            since_ms=since_ms,
         )
         matched = []
         for m in candidates:
@@ -1662,6 +1836,9 @@ class Store:
             if subj:
                 haystacks.append(subj)
             haystacks.extend(message_refs(m))
+            for k, v in message_meta(m).items():
+                haystacks.append(f"{k}={v}")
+                haystacks.append(v)
             if any(matcher(text) for text in haystacks):
                 matched.append(m)
         snapshot.messages = self.filter_messages(matched, tail=tail)

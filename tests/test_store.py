@@ -633,10 +633,11 @@ class MailboxTest(unittest.TestCase):
         self.assertEqual(inbox.messages, [legacy])
 
         reply, warnings = self.store.reply(
-            self.session, "bob", legacy_id, "v2 reply", reply_all=True, kind="decision"
+            self.session, "bob", legacy_id, "v3 reply", reply_all=True, kind="decision"
         )
         self.assertEqual(warnings, [])
-        self.assertEqual(reply["v"], 2)
+        self.assertEqual(reply["v"], 3)
+        self.assertEqual(reply["meta"], {})
         self.assertEqual(reply["to"], ["all"])
         self.assertEqual(legacy_path.read_bytes(), before_bytes)
 
@@ -789,7 +790,7 @@ class MailboxTest(unittest.TestCase):
 
     def test_newer_schema_version_reports_upgrade_hint(self):
         future = self.send("Future")
-        future_rec = dict(future, v=3, id=uuid.uuid4().hex)
+        future_rec = dict(future, v=4, id=uuid.uuid4().hex)
         self.write_record(future_rec)
         snap = self.store.scan(self.session)
         self.assertTrue(any("upgrade notedrop" in w for w in snap.warnings))
@@ -811,8 +812,8 @@ class MailboxTest(unittest.TestCase):
             nonlocal dropped
             if not dropped:
                 dropped = True
-                (self.messages / "new-v3.json").write_text(
-                    json.dumps({"v": 3, "id": "a" * 32}), encoding="utf-8"
+                (self.messages / "new-v4.json").write_text(
+                    json.dumps({"v": 4, "id": "a" * 32}), encoding="utf-8"
                 )
             real_sleep(min(seconds, 0.02))
 
@@ -1582,7 +1583,7 @@ class MailboxTest(unittest.TestCase):
         good_att.write_bytes(b"first-clean-bytes")
         clash_att = self.root / "clash.txt"
         clash_att.write_bytes(b"clash-real-bytes")
-        clash_name = f"{hashlib.sha256(b'clash-real-bytes').hexdigest()[:16]}-clash.txt"
+        clash_name = f"{hashlib.sha256(b'clash-real-bytes').hexdigest()}-clash.txt"
         art_dir = self.path / "artifacts"
         art_dir.mkdir(exist_ok=True)
         (art_dir / clash_name).write_bytes(b"corrupted-different-bytes")
@@ -1605,7 +1606,7 @@ class MailboxTest(unittest.TestCase):
             attachments=[good_att, good_att],
         )
         expected_art_ref = (
-            f"artifact:{hashlib.sha256(b'first-clean-bytes').hexdigest()[:16]}-first-clean.txt"
+            f"artifact:{hashlib.sha256(b'first-clean-bytes').hexdigest()}-first-clean.txt"
         )
         self.assertEqual(deduped["refs"], ["src/a.py@1", "src/b.py@2", expected_art_ref])
 
@@ -1952,8 +1953,8 @@ class MailboxTest(unittest.TestCase):
         att2 = self.root / "conflicting-second.txt"
         att1.write_bytes(b"first-transient-bytes")
         att2.write_bytes(b"second-real-bytes")
-        name1 = f"{hashlib.sha256(b'first-transient-bytes').hexdigest()[:16]}-transient-first.txt"
-        name2 = f"{hashlib.sha256(b'second-real-bytes').hexdigest()[:16]}-conflicting-second.txt"
+        name1 = f"{hashlib.sha256(b'first-transient-bytes').hexdigest()}-transient-first.txt"
+        name2 = f"{hashlib.sha256(b'second-real-bytes').hexdigest()}-conflicting-second.txt"
         art_dir = self.path / "artifacts"
         art_dir.mkdir(exist_ok=True)
         (art_dir / name1).write_bytes(b"first-transient-bytes")
@@ -2051,9 +2052,10 @@ class MailboxTest(unittest.TestCase):
                 key="legacy-mixed-key",
             )
 
-        # Fresh keyed sends still publish lowercase artifact names.
+        # Fresh keyed sends publish full 64-hex lowercase artifact names.
         fresh = self.send("Brand new mixed-case send", attachments=[report], key="fresh-mixed-key")
-        self.assertEqual(fresh["refs"], [f"artifact:{digest_prefix}-report.txt"])
+        full_digest = hashlib.sha256(data).hexdigest()
+        self.assertEqual(fresh["refs"], [f"artifact:{full_digest}-report.txt"])
 
     def test_wait_forces_pending_rescan_after_exhausting_warning_retries(self):
         # 1. Successive partial JSON rewrites across 3 settle attempts followed by a steady
@@ -2114,6 +2116,581 @@ class MailboxTest(unittest.TestCase):
         self.assertEqual(snap2.messages, [])
         self.assertEqual(snap2.warnings, ["w4"])
         self.assertEqual(sleeps2, [30.0, 0.02, 0.02, 0.02, 0.02])
+
+    def test_v3_meta_validation_sorting_filtering_search_brief_and_idempotency(self):
+        # Default send writes v: 3 with empty meta; supplied meta is sorted deterministically.
+        plain = self.send("Plain v3")
+        self.assertEqual(plain["v"], 3)
+        self.assertEqual(plain["meta"], {})
+
+        tagged = self.send(
+            "Tagged v3",
+            kind="handoff",
+            subject="Review ready",
+            meta={"z.key": "last", "a_key": "first", "phase": "review"},
+        )
+        self.assertEqual(tagged["v"], 3)
+        self.assertEqual(list(tagged["meta"]), ["a_key", "phase", "z.key"])
+        on_disk = (self.messages / f"{tagged['id']}.json").read_text(encoding="utf-8")
+        self.assertIn('"meta": {"a_key": "first", "phase": "review", "z.key": "last"}', on_disk)
+
+        reply_msg, reply_warnings = self.store.reply(
+            self.session,
+            "bob",
+            tagged["id"],
+            "Reply with meta",
+            meta={"phase": "review", "verdict": "approve"},
+        )
+        self.assertEqual(reply_warnings, [])
+        self.assertEqual(reply_msg["v"], 3)
+        self.assertEqual(reply_msg["meta"], {"phase": "review", "verdict": "approve"})
+
+        # Boundary tests: 16 entries and 256 UTF-8 bytes succeed; 17 and 257 fail.
+        max_meta = {f"k{i:02d}": f"v{i}" for i in range(16)}
+        max_msg = self.send("Sixteen meta entries", meta=max_meta)
+        self.assertEqual(len(max_msg["meta"]), 16)
+        with self.assertRaisesRegex(Error, "At most 16"):
+            self.send("Too many meta", meta={f"k{i:02d}": "v" for i in range(17)})
+
+        utf8_256 = "é" * 128  # 128 * 2 = 256 UTF-8 bytes
+        self.assertEqual(len(utf8_256.encode("utf-8")), 256)
+        self.send("Exact 256B meta value", meta={"exact": utf8_256})
+        with self.assertRaisesRegex(Error, "256 UTF-8 bytes"):
+            self.send("257B meta value", meta={"over": utf8_256 + "x"})
+
+        # Invalid keys, values, and types are rejected.
+        for bad_meta in (
+            "not-a-dict",
+            ["k=v"],
+            {"": "v"},
+            {"Uppercase": "v"},
+            {"0starts-digit": "v"},
+            {"-leading-dash": "v"},
+            {"a" + "b" * 64: "v"},
+            {"bad key": "v"},
+            {"a\n": "v"},
+            {"ok": ""},
+            {"ok": "   "},
+            {"ok": 123},
+            {"ok": None},
+            {"ok": "line1\nline2"},
+            {"ok": "bad\x00nul"},
+            {"ok": "bad\u2028sep"},
+            {"ok": "\ud800"},
+        ):
+            with self.subTest(bad_meta=bad_meta), self.assertRaises(Error):
+                self.send("Bad meta", meta=bad_meta)
+
+        # Read-time schema checks reject malformed v3 and extra fields on v2.
+        bad_v3_null = dict(plain, id=uuid.uuid4().hex, meta=None)
+        self.write_record(bad_v3_null, "bad-v3-null.json")
+        bad_v3_missing = {k: v for k, v in plain.items() if k != "meta"}
+        bad_v3_missing["id"] = uuid.uuid4().hex
+        self.write_record(bad_v3_missing, "bad-v3-missing.json")
+        bad_v2_extra = dict(plain, v=2, id=uuid.uuid4().hex)
+        self.write_record(bad_v2_extra, "bad-v2-extra.json")
+        bad_snap = self.store.scan(self.session)
+        self.assertTrue(any("bad-v3-null.json" in w for w in bad_snap.warnings))
+        self.assertTrue(any("bad-v3-missing.json" in w for w in bad_snap.warnings))
+        self.assertTrue(any("bad-v2-extra.json" in w for w in bad_snap.warnings))
+        for fname in ("bad-v3-null.json", "bad-v3-missing.json", "bad-v2-extra.json"):
+            (self.messages / fname).unlink()
+
+        # Pre-existing v1 and v2 records stay untouched (no silent migration) and support keyed retry.
+        v1_id = uuid.uuid4().hex
+        v1_rec = {
+            "v": 1,
+            "id": v1_id,
+            "session": self.session,
+            "ts": 1700000000001,
+            "from": "alice",
+            "to": "bob",
+            "thread": v1_id,
+            "in_reply_to": None,
+            "body": "Legacy v1 body",
+        }
+        v2_key_id = deterministic_key_id(self.session, "alice", "v2-legacy-key")
+        v2_rec = {
+            "v": 2,
+            "id": v2_key_id,
+            "session": self.session,
+            "ts": 1700000000002,
+            "from": "alice",
+            "to": ["bob"],
+            "thread": v2_key_id,
+            "in_reply_to": None,
+            "kind": "note",
+            "subject": "Legacy v2",
+            "refs": [],
+            "body": "Legacy v2 body",
+        }
+        v1_path = self.write_record(v1_rec)
+        v2_path = self.write_record(v2_rec)
+        v1_before = (v1_path.lstat().st_ino, hashlib.sha256(v1_path.read_bytes()).hexdigest())
+        v2_before = (v2_path.lstat().st_ino, hashlib.sha256(v2_path.read_bytes()).hexdigest())
+
+        # Retrying a v2 keyed message with empty meta returns the existing v2 record idempotently.
+        retried_v2 = self.send(
+            "Legacy v2 body",
+            subject="Legacy v2",
+            key="v2-legacy-key",
+        )
+        self.assertEqual(retried_v2, v2_rec)
+        # Adding differing meta on the same key fails as a conflict.
+        with self.assertRaisesRegex(Error, "Idempotency key"):
+            self.send(
+                "Legacy v2 body",
+                subject="Legacy v2",
+                key="v2-legacy-key",
+                meta={"phase": "review"},
+            )
+        # Keyed v3 send with meta matches regardless of key order and rejects changed meta.
+        k3 = self.send("Keyed v3", key="k3-meta", meta={"b": "2", "a": "1"})
+        k3_retry = self.send("Keyed v3", key="k3-meta", meta={"a": "1", "b": "2"})
+        self.assertEqual(k3_retry, k3)
+        with self.assertRaisesRegex(Error, "Idempotency key"):
+            self.send("Keyed v3", key="k3-meta", meta={"a": "1", "b": "3"})
+
+        self.assertEqual(
+            (v1_path.lstat().st_ino, hashlib.sha256(v1_path.read_bytes()).hexdigest()),
+            v1_before,
+        )
+        self.assertEqual(
+            (v2_path.lstat().st_ino, hashlib.sha256(v2_path.read_bytes()).hexdigest()),
+            v2_before,
+        )
+
+        # Filtering by meta uses AND semantics on inbox, search, and ack_matching.
+        only_tagged = self.store.inbox(
+            self.session, "bob", meta={"phase": "review", "a_key": "first"}
+        )
+        self.assertEqual([m["id"] for m in only_tagged.messages], [tagged["id"]])
+        no_match = self.store.inbox(self.session, "bob", meta={"phase": "review", "a_key": "wrong"})
+        self.assertEqual(no_match.messages, [])
+
+        # Search matches both k=v and v (including anchored regexes).
+        by_kv = self.store.search(self.session, "verdict=approve")
+        self.assertEqual([m["id"] for m in by_kv.messages], [reply_msg["id"]])
+        by_val_regex = self.store.search(self.session, r"^approve$", regex=True)
+        self.assertEqual([m["id"] for m in by_val_regex.messages], [reply_msg["id"]])
+        by_kv_regex = self.store.search(
+            self.session, r"^phase=review$", regex=True, meta={"verdict": "approve"}
+        )
+        self.assertEqual([m["id"] for m in by_kv_regex.messages], [reply_msg["id"]])
+
+        # ack_matching with meta only acknowledges matching unread messages.
+        acked, ack_warnings = self.store.ack_matching(
+            self.session, "bob", meta={"phase": "review", "a_key": "first"}
+        )
+        self.assertEqual(ack_warnings, [])
+        self.assertEqual(acked, [tagged["id"]])
+        remaining_ids = {m["id"] for m in self.store.inbox(self.session, "bob").messages}
+        self.assertNotIn(tagged["id"], remaining_ids)
+        self.assertIn(plain["id"], remaining_ids)
+
+        # Brief includes meta when non-empty and still strictly obeys max_bytes=512 with huge meta.
+        brief_full, _ = self.store.brief(self.session, reader="alice")
+        highlights_by_id = {item["id"]: item for item in brief_full["recent_highlights"]}
+        self.assertEqual(
+            highlights_by_id[tagged["id"]]["meta"],
+            {"a_key": "first", "phase": "review", "z.key": "last"},
+        )
+        sess_huge = self.store.new("huge-meta-brief", "Goal")
+        self.store.send(
+            sess_huge,
+            "alice",
+            "bob",
+            "Body text",
+            kind="question",
+            meta={f"k{i:02d}": "v" * 250 for i in range(16)},
+        )
+        tight_512, _ = self.store.brief(sess_huge, reader="bob", max_bytes=512)
+        encoded_512 = json.dumps(tight_512, ensure_ascii=False).encode("utf-8") + b"\n"
+        self.assertLessEqual(len(encoded_512), 512)
+
+    def test_full_64hex_artifacts_and_legacy_16hex_read_only_compat(self):
+        payload = b"artifact-64hex-content\n"
+        full_digest = hashlib.sha256(payload).hexdigest()
+        src = self.root / "DesignDoc.txt"
+        src.write_bytes(payload)
+
+        info = self.store.attach(self.session, src)
+        self.assertEqual(info["name"], f"{full_digest}-designdoc.txt")
+        self.assertEqual(len(info["name"].split("-", 1)[0]), 64)
+        self.assertEqual(self.store.fetch_artifact(self.session, info["ref"]), payload)
+
+        # Tampered 64-hex artifact fails verification.
+        tamper_src = self.root / "tamper.bin"
+        tamper_src.write_bytes(b"original-256-bit-data")
+        tamper_info = self.store.attach(self.session, tamper_src)
+        (self.path / "artifacts" / tamper_info["name"]).write_bytes(b"modified-256-bit-data")
+        with self.assertRaisesRegex(Error, "digest verification"):
+            self.store.fetch_artifact(self.session, tamper_info["ref"])
+
+        # Legacy 16-hex artifact remains listable and readable without modification.
+        legacy_bytes = b"legacy-16hex-artifact-bytes"
+        legacy_name = f"{hashlib.sha256(legacy_bytes).hexdigest()[:16]}-OldReport.txt"
+        legacy_path = self.path / "artifacts" / legacy_name
+        legacy_path.write_bytes(legacy_bytes)
+        legacy_before = (
+            legacy_path.lstat().st_ino,
+            hashlib.sha256(legacy_path.read_bytes()).hexdigest(),
+        )
+        listed, warnings = self.store.artifacts(self.session)
+        self.assertEqual(warnings, [])
+        listed_names = {item["name"] for item in listed}
+        self.assertIn(info["name"], listed_names)
+        self.assertIn(legacy_name, listed_names)
+        self.assertEqual(self.store.fetch_artifact(self.session, legacy_name), legacy_bytes)
+        self.assertEqual(
+            (legacy_path.lstat().st_ino, hashlib.sha256(legacy_path.read_bytes()).hexdigest()),
+            legacy_before,
+        )
+
+        # Tampered legacy 16-hex artifact fails digest verification.
+        bad_legacy = f"{hashlib.sha256(b'expected').hexdigest()[:16]}-broken.txt"
+        (self.path / "artifacts" / bad_legacy).write_bytes(b"corrupted")
+        with self.assertRaisesRegex(Error, "digest verification"):
+            self.store.fetch_artifact(self.session, bad_legacy)
+
+        # Keyed retry matches pre-0.4.0 16-hex lowercase ref too without writing a new artifact.
+        sess_retry = self.store.new("legacy-16-retry", "test")
+        att1 = self.root / "Summary.txt"
+        att1.write_bytes(b"summary-bytes")
+        att2 = self.root / "Patch.diff"
+        att2.write_bytes(b"diff-bytes")
+        d1 = hashlib.sha256(b"summary-bytes").hexdigest()
+        d2 = hashlib.sha256(b"diff-bytes").hexdigest()
+        keyed_id = deterministic_key_id(sess_retry, "alice", "multi-legacy-key")
+        legacy_v2 = {
+            "v": 2,
+            "id": keyed_id,
+            "session": sess_retry,
+            "ts": 1700000000010,
+            "from": "alice",
+            "to": ["bob"],
+            "thread": keyed_id,
+            "in_reply_to": None,
+            "kind": "handoff",
+            "subject": "Two files",
+            "refs": [f"artifact:{d1[:16]}-summary.txt", f"artifact:{d2[:16]}-Patch.diff"],
+            "body": "Legacy multi-attach retry",
+        }
+        msg_path = self.store.session_path(sess_retry) / "messages" / f"{keyed_id}.json"
+        msg_path.write_text(json.dumps(legacy_v2), encoding="utf-8")
+        retried = self.store.send(
+            sess_retry,
+            "alice",
+            "bob",
+            "Legacy multi-attach retry",
+            kind="handoff",
+            subject="Two files",
+            attachments=[att1, att2],
+            key="multi-legacy-key",
+        )
+        self.assertEqual(retried, legacy_v2)
+        self.assertFalse((self.store.session_path(sess_retry) / "artifacts").exists())
+
+        # A v3 keyed message with explicit legacy 16-hex --ref must NOT false-match a later --attach.
+        self.store.send(
+            sess_retry,
+            "alice",
+            "bob",
+            "Explicit legacy ref",
+            refs=[f"artifact:{d1[:16]}-summary.txt"],
+            key="v3-explicit-16hex",
+        )
+        with self.assertRaisesRegex(Error, "Idempotency key"):
+            self.store.send(
+                sess_retry,
+                "alice",
+                "bob",
+                "Explicit legacy ref",
+                attachments=[att1],
+                key="v3-explicit-16hex",
+            )
+        self.assertFalse((self.store.session_path(sess_retry) / "artifacts").exists())
+
+        # Mixing 16-hex and 64-hex refs in a v2 record must NOT match --attach retries.
+        mixed_id = deterministic_key_id(sess_retry, "alice", "v2-mixed-hex")
+        mixed_v2 = {
+            "v": 2,
+            "id": mixed_id,
+            "session": sess_retry,
+            "ts": 1700000000011,
+            "from": "alice",
+            "to": ["bob"],
+            "thread": mixed_id,
+            "in_reply_to": None,
+            "kind": "note",
+            "subject": None,
+            "refs": [f"artifact:{d1[:16]}-summary.txt", f"artifact:{d2}-patch.diff"],
+            "body": "Mixed hex",
+        }
+        (self.store.session_path(sess_retry) / "messages" / f"{mixed_id}.json").write_text(
+            json.dumps(mixed_v2), encoding="utf-8"
+        )
+        with self.assertRaisesRegex(Error, "Idempotency key"):
+            self.store.send(
+                sess_retry,
+                "alice",
+                "bob",
+                "Mixed hex",
+                attachments=[att1, att2],
+                key="v2-mixed-hex",
+            )
+
+    def test_wait_expect_quorum_validation_delivery_conflicts_and_timeout(self):
+        # Validation errors.
+        for bad_expect in ("", [], ["all"], "alice,all", "alice,", [f"p{i}" for i in range(65)]):
+            with self.subTest(bad_expect=bad_expect), self.assertRaises(Error):
+                self.store.wait(self.session, "coord", expect=bad_expect, timeout=0.05)
+        with self.assertRaisesRegex(Error, "Cannot combine --expect with --from"):
+            self.store.wait(self.session, "coord", sender="alice", expect=["alice"], timeout=0.05)
+
+        # 1. Baseline quorum met immediately; unrelated sender is excluded.
+        s1 = self.store.new("quorum-base", "test")
+        m_a = self.store.send(s1, "alice", "coord", "from alice", meta={"round": "1"})
+        self.store.send(s1, "carol", "coord", "from carol", meta={"round": "1"})
+        m_b = self.store.send(s1, "bob", "coord", "from bob", meta={"round": "1"})
+        snap, timed_out = self.store.wait(
+            s1,
+            "coord",
+            expect=["alice,bob", "alice"],
+            meta={"round": "1"},
+            timeout=1.0,
+            interval=0.05,
+            settle=0.0,
+        )
+        self.assertFalse(timed_out)
+        self.assertEqual([m["id"] for m in snap.messages], [m_a["id"], m_b["id"]])
+        self.assertFalse(self.store.state_home.exists())
+
+        # 2. Arrives over time; non-matching meta does not satisfy quorum.
+        s2 = self.store.new("quorum-arrive", "test")
+        self.store.send(s2, "alice", "coord", "wrong phase", meta={"phase": "draft"})
+        real_sleep = time.sleep
+        step = 0
+
+        def deliver_peers(seconds):
+            nonlocal step
+            step += 1
+            if step == 1:
+                self.store.send(s2, "alice", "coord", "alice ready", meta={"phase": "final"})
+            elif step == 2:
+                self.store.send(s2, "carol", "coord", "unrelated", meta={"phase": "final"})
+            elif step == 3:
+                self.store.send(s2, "bob", "coord", "bob ready", meta={"phase": "final"})
+            real_sleep(min(seconds, 0.01))
+
+        with patch("notedrop.store.time.sleep", side_effect=deliver_peers):
+            snap2, timed_out2 = self.store.wait(
+                s2,
+                "coord",
+                expect="alice,bob",
+                meta={"phase": "final"},
+                timeout=2.0,
+                interval=0.05,
+                settle=0.0,
+            )
+        self.assertFalse(timed_out2)
+        self.assertEqual({m["from"] for m in snap2.messages}, {"alice", "bob"})
+        self.assertFalse(self.store.state_home.exists())
+
+        # 3. Conflict arriving during settle drops quorum and NEVER swallows the warning (exit 3).
+        s3 = self.store.new("quorum-settle-conflict", "test")
+        self.store.send(s3, "alice", "coord", "alice ok")
+        bob_msg = None
+        conflicted = False
+
+        def conflict_during_settle(seconds):
+            nonlocal bob_msg, conflicted
+            if bob_msg is None:
+                bob_msg = self.store.send(s3, "bob", "coord", "bob ok")
+            elif not conflicted:
+                conflicted = True
+                conflict_copy = dict(bob_msg, body="bob tampered conflict")
+                (self.store.session_path(s3) / "messages" / "bob-conflict.json").write_text(
+                    json.dumps(conflict_copy), encoding="utf-8"
+                )
+            real_sleep(min(seconds, 0.01))
+
+        with patch("notedrop.store.time.sleep", side_effect=conflict_during_settle):
+            snap3, timed_out3 = self.store.wait(
+                s3, "coord", expect=["alice", "bob"], timeout=2.0, interval=0.05, settle=0.05
+            )
+        self.assertFalse(timed_out3)
+        self.assertEqual(snap3.messages, [])
+        self.assertTrue(
+            any("Conflicting contents" in w and "bob-conflict.json" in w for w in snap3.warnings)
+        )
+
+        # 4. Concurrent ack during settle drops quorum without warnings -> keeps waiting to timeout
+        # and returns remaining partial message.
+        s4 = self.store.new("quorum-settle-ack", "test")
+        alice_m4 = self.store.send(s4, "alice", "coord", "alice acked later")
+        bob_m4 = None
+        acked_during = False
+
+        def ack_during_settle(seconds):
+            nonlocal bob_m4, acked_during
+            if bob_m4 is None:
+                bob_m4 = self.store.send(s4, "bob", "coord", "bob remains")
+            elif not acked_during:
+                acked_during = True
+                self.store.ack(s4, "coord", [alice_m4["id"]])
+            real_sleep(min(seconds, 0.02))
+
+        with patch("notedrop.store.time.sleep", side_effect=ack_during_settle):
+            snap4, timed_out4 = self.store.wait(
+                s4, "coord", expect=["alice", "bob"], timeout=0.15, interval=0.05, settle=0.05
+            )
+        self.assertTrue(acked_during)
+        self.assertTrue(timed_out4)
+        self.assertEqual([m["id"] for m in snap4.messages], [bob_m4["id"]])
+
+        # 5. Persistent unreadable file before quorum met -> exit 3 (messages=[]).
+        s5 = self.store.new("quorum-unreadable", "test")
+        self.store.send(s5, "alice", "coord", "alice partial")
+        dropped_bad = False
+
+        def drop_bad(seconds):
+            nonlocal dropped_bad
+            if not dropped_bad:
+                dropped_bad = True
+                (self.store.session_path(s5) / "messages" / "corrupt-bob.json").write_text(
+                    "{", encoding="utf-8"
+                )
+            real_sleep(min(seconds, 0.01))
+
+        with patch("notedrop.store.time.sleep", side_effect=drop_bad):
+            snap5, timed_out5 = self.store.wait(
+                s5, "coord", expect=["alice", "bob"], timeout=2.0, interval=0.05, settle=0.05
+            )
+        self.assertFalse(timed_out5)
+        self.assertEqual(snap5.messages, [])
+        self.assertTrue(any("corrupt-bob.json" in w for w in snap5.warnings))
+
+        # 6. Timeout preserves partial unread messages and does not ack.
+        s6 = self.store.new("quorum-timeout", "test")
+        m_partial = self.store.send(s6, "alice", "coord", "only alice arrived")
+        self.store.send(s6, "dave", "coord", "unrelated peer")
+        snap6, timed_out6 = self.store.wait(
+            s6, "coord", expect=["alice", "bob"], timeout=0.08, interval=0.05, settle=0.0
+        )
+        self.assertTrue(timed_out6)
+        self.assertEqual([m["id"] for m in snap6.messages], [m_partial["id"]])
+
+    def test_status_thread_scoping_and_meta_visibility(self):
+        att_t1 = self.root / "t1.txt"
+        att_t1.write_bytes(b"thread-1-artifact")
+        att_unused = self.root / "unused.txt"
+        att_unused.write_bytes(b"unused-session-artifact")
+        self.store.attach(self.session, att_unused)
+
+        q_t1 = self.send(
+            "Thread 1 question",
+            sender="alice",
+            to="bob",
+            kind="question",
+            subject="Q in thread 1",
+            attachments=[att_t1],
+            meta={"priority": "high"},
+        )
+        # Second message in thread 1 reusing the same artifact ref + bogus non-existent artifact
+        # refs verifies unique counting of only locally present validated artifacts.
+        legacy_t1_bytes = b"legacy-thread-1-artifact"
+        legacy_t1_name = f"{hashlib.sha256(legacy_t1_bytes).hexdigest()[:16]}-legacy-t1.txt"
+        (self.path / "artifacts" / legacy_t1_name).write_bytes(legacy_t1_bytes)
+        h_t1 = self.send(
+            "Thread 1 handoff",
+            sender="alice",
+            to="bob",
+            thread=q_t1["thread"],
+            kind="handoff",
+            subject="H in thread 1",
+            refs=[
+                *q_t1["refs"],
+                f"artifact:{legacy_t1_name}",
+                "artifact:does-not-exist",
+                "artifact:",
+            ],
+            meta={"phase": "review"},
+        )
+        # Separate thread 2 without meta.
+        q_t2 = self.send(
+            "Thread 2 question",
+            sender="carol",
+            to="bob",
+            kind="question",
+            subject="Q in thread 2",
+        )
+
+        unscoped, warnings = self.store.status(self.session, reader="bob")
+        self.assertEqual(warnings, [])
+        self.assertNotIn("thread", unscoped)
+        self.assertEqual(unscoped["message_count"], 3)
+        self.assertEqual(unscoped["thread_count"], 2)
+        self.assertEqual(unscoped["artifact_count"], 3)
+        self.assertEqual(unscoped["unread_count"], 3)
+        open_by_id = {item["id"]: item for item in unscoped["open_questions"]}
+        self.assertEqual(open_by_id[q_t1["id"]]["meta"], {"priority": "high"})
+        self.assertNotIn("meta", open_by_id[q_t2["id"]])
+        self.assertEqual(unscoped["recent_highlights"][0]["id"], h_t1["id"])
+        self.assertEqual(unscoped["recent_highlights"][0]["meta"], {"phase": "review"})
+
+        # Add an invalid entry in artifacts/ to prove status --thread preserves artifact warnings.
+        (self.path / "artifacts" / "bad-name.txt").write_bytes(b"invalid")
+        scoped, scoped_warnings = self.store.status(
+            self.session, reader="bob", thread=q_t1["thread"]
+        )
+        self.assertTrue(any("bad-name.txt" in w for w in scoped_warnings))
+        self.assertEqual(scoped["thread"], q_t1["thread"])
+        self.assertEqual(scoped["message_count"], 2)
+        self.assertEqual(scoped["thread_count"], 1)
+        self.assertEqual(scoped["artifact_count"], 2)
+        self.assertEqual(scoped["unread_count"], 2)
+        self.assertEqual([p["alias"] for p in scoped["peers"]], ["alice"])
+        self.assertEqual([item["id"] for item in scoped["open_questions"]], [q_t1["id"]])
+        self.assertEqual([item["id"] for item in scoped["recent_highlights"]], [h_t1["id"]])
+
+        with self.assertRaises(Error):
+            self.store.status(self.session, thread="not-a-valid-thread-id")
+
+    def test_conflict_diagnostics_surface_filenames_in_scan_and_doctor(self):
+        original = self.send("Original body")
+        cid = original["id"]
+        canonical = f"{cid}.json"
+        non_canonical = "provider-conflict-copy.json"
+        self.write_record(dict(original, body="Conflicting body"), non_canonical)
+
+        expected = (
+            f"Conflicting contents for message {cid} "
+            f"({', '.join(repr(n) for n in sorted([canonical, non_canonical]))}); excluded"
+        )
+        snap = self.store.scan(self.session)
+        self.assertIn(cid, snap.conflicts)
+        self.assertIn(expected, snap.warnings)
+
+        report = self.store.doctor(session=self.session)
+        self.assertFalse(report["ok"])
+        self.assertIn(expected, report["issues"])
+
+        # Comma, paren, and control characters in conflicting filenames are repr-quoted and escaped.
+        second = self.send("Second body")
+        cid2 = second["id"]
+        tricky = "conflict (1, 2)\x1b[31m.json"
+        self.write_record(dict(second, body="Tricky conflict"), tricky)
+        expected2 = (
+            f"Conflicting contents for message {cid2} "
+            f"({', '.join(repr(n) for n in sorted([f'{cid2}.json', tricky]))}); excluded"
+        )
+        snap2 = self.store.scan(self.session)
+        self.assertIn(expected2, snap2.warnings)
+        self.assertTrue(all("\x1b" not in w for w in snap2.warnings))
+        report2 = self.store.doctor(session=self.session)
+        self.assertIn(expected2, report2["issues"])
+        self.assertTrue(all("\x1b" not in issue for issue in report2["issues"]))
 
 
 class RepositoryTest(unittest.TestCase):

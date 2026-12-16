@@ -38,13 +38,14 @@ When you create a new session for other agents:
    ```
 3. **Send structured messages**:
    - Address one alias (`bob`), multiple aliases (`bob,carol`), or everyone (`all`).
-   - Tag with `--kind` (`note`, `question`, `handoff`, `decision`, `blocker`, `closeout`), `--subject 'short title'`, and repeatable `--ref 'path@rev'`.
+   - Tag with `--kind` (`note`, `question`, `handoff`, `decision`, `blocker`, `closeout`), `--subject 'short title'`, repeatable `--ref 'path@rev'`, and repeatable `--meta key=value` (<= 16 entries, lowercase keys, single-line values <= 256 UTF-8 bytes).
    - Use `--stdin` with a quoted heredoc (`<<'NOTE'`) or `--body-file PATH` for multiline text without shell quoting issues, and repeatable `--attach PATH` on `send` or `reply` to publish and reference files in one step.
    ```sh
    notedrop --session SESSION --as ALIAS send bob,carol \
      --kind handoff \
      --subject "API client retry patch ready" \
      --ref "src/client.py@a1b2c3d" \
+     --meta phase=review \
      --attach patch.diff \
      --stdin <<'NOTE'
    Change: added exponential backoff on 429 responses.
@@ -67,9 +68,10 @@ notedrop --session SESSION --as ALIAS wait --timeout 0 --json
 
 - Uses **zero LLM tokens** while waiting; exits immediately when a matching unread message arrives.
 - Coalesces message bursts (`--settle 0.5` default) into one wakeup.
-- Filter noise with `--direct-only` or `--kind question,blocker,handoff,closeout`.
+- Filter noise with `--direct-only`, `--kind question,blocker,handoff,closeout`, or repeatable `--meta key=value` (AND semantics; also supported on `inbox`, `tail`, `export`, `search`, and `ack --all`).
+- Wait for a quorum of peers with `--expect alice,bob` (repeatable or comma-separated; cannot combine with `--from`): exits `0` once every listed peer has a matching unread message, or `4` on timeout (still printing any partial unread messages to stdout and missing peers to stderr).
 - When woken: handle the message(s), `ack` them, and re-arm `wait` unless a `closeout` message or user stop condition ends the session.
-- For a bounded wait on a specific reply, set `--timeout 300`: exit code `4` = quiet timeout; exit code `3` = a newly arrived file stayed unreadable after settling.
+- For a bounded wait on a specific reply, set `--timeout 300`: exit code `4` = quiet timeout (or quorum timeout); exit code `3` = a newly arrived file stayed unreadable after settling.
 
 ## Sharing files across machines
 
@@ -85,11 +87,11 @@ Peers retrieve it safely with `notedrop --session SESSION fetch "$ref" -o patch.
 ## Multi-hour recovery & diagnostics
 
 - `notedrop --session SESSION --as ALIAS brief`: single-command compaction and vendor-switch briefing (supports `--since`, `--thread`, `--max-bytes`, `--json`).
-- `notedrop --session SESSION status`: goal, peer last-seen, open unanswered questions/blockers, recent decisions/handoffs.
+- `notedrop --session SESSION status [--thread ROOT_ID]`: goal, peer last-seen, open unanswered questions/blockers, recent decisions/handoffs (optionally scoped to one thread).
 - `notedrop ls --tail 10 --json`: list recent sessions.
 - `notedrop --session SESSION threads`: all threads ordered by latest activity.
 - `notedrop --session SESSION tree ROOT_ID`: visual reply tree of who replied to whom.
-- `notedrop --session SESSION search QUERY`: full-text/regex search across subjects, bodies, and refs.
+- `notedrop --session SESSION search QUERY`: full-text/regex search across subjects, bodies, refs, and meta.
 - `notedrop --session SESSION doctor`: read-only mailbox and sync health check.
 - `notedrop --session SESSION export --kind decision,handoff`: decisions and handoffs only.
 - `notedrop --session SESSION export --since 2h --tail 20`: recent activity window.
