@@ -622,6 +622,84 @@ class ReviewContractSmokeTest(unittest.TestCase):
         self.assertEqual(sleep_mock.call_count, rq.ATTEMPTS - 1)
         self.assertIn("timed out", str(ctx.exception))
 
+    def test_final_query_uses_filtered_count_for_paginated_lifecycle_check(self) -> None:
+        query = rc._final_query()
+        self.assertIn("filteredCount", query)
+        self.assertNotIn("totalCount", query)
+
+        head = "a" * 40
+        base = "b" * 40
+
+        def make_page(files_nodes: list[dict], *, has_next: bool) -> dict:
+            return {
+                "data": {
+                    "repository": {
+                        "owner": {"__typename": "User", "login": "example-owner"},
+                        "pullRequest": {
+                            "state": "OPEN",
+                            "isDraft": False,
+                            "headRefOid": head,
+                            "baseRefName": "main",
+                            "baseRefOid": base,
+                            "title": "Large paginated PR",
+                            "body": "",
+                            "author": {"__typename": "User", "login": "example-owner"},
+                            "comments": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+                            "reviews": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+                            "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+                            "commits": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+                            "files": {
+                                "pageInfo": {
+                                    "hasNextPage": has_next,
+                                    "endCursor": "c1" if has_next else None,
+                                },
+                                "nodes": files_nodes,
+                            },
+                            "timelineItems": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+                        },
+                    }
+                }
+            }
+
+        def make_final(filtered_count: object) -> dict:
+            return {
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "state": "OPEN",
+                            "isDraft": False,
+                            "headRefOid": head,
+                            "baseRefName": "main",
+                            "baseRefOid": base,
+                            "timelineItems": {
+                                "filteredCount": filtered_count,
+                                "totalCount": 42,
+                                "nodes": [],
+                            },
+                        }
+                    }
+                }
+            }
+
+        pages = [
+            make_page([{"path": "a.py", "changeType": "MODIFIED"}], has_next=True),
+            make_page([{"path": "b.py", "changeType": "ADDED"}], has_next=False),
+            make_final(0),
+        ]
+        snap = rc.collect(lambda _args: pages.pop(0), "example-owner/notedrop", 1)
+        self.assertTrue(snap["complete"])
+        self.assertEqual(snap["changed_files"], ["a.py", "b.py"])
+
+        for bad_count in (None, False, True, "0", 1):
+            with self.subTest(bad_count=bad_count):
+                bad_pages = [
+                    make_page([{"path": "a.py", "changeType": "MODIFIED"}], has_next=True),
+                    make_page([{"path": "b.py", "changeType": "ADDED"}], has_next=False),
+                    make_final(bad_count),
+                ]
+                with self.assertRaisesRegex(rc.EvidenceError, "lifecycle changed"):
+                    rc.collect(lambda _args, seq=bad_pages: seq.pop(0), "example-owner/notedrop", 1)
+
 
 if __name__ == "__main__":
     unittest.main()

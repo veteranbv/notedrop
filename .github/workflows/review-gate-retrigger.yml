@@ -43,7 +43,11 @@ jobs:
           && contains(github.event.comment.body, '<!-- codex-review-receipt:v1 -->'))
         || (github.event.action == 'edited'
           && contains(github.event.comment.body, '<!-- codex-review-state:v1 ')
-          && contains(github.event.comment.body, '"status":"completed"'))
+          && (
+            contains(github.event.comment.body, '"status":"completed"')
+            || contains(github.event.comment.body, '"has_unresolved_findings":true')
+            || contains(github.event.comment.body, '"security_review":{"commit_sha":"')
+          ))
       )
     # Job-level, not workflow-level: a workflow-level group lets an event whose
     # job is skipped by `if:` (e.g. a still-running summary edit) cancel the
@@ -73,16 +77,17 @@ jobs:
           fi
           head_sha=$(jq -r '.head.sha' <<<"${pr_json}")
 
-          # Prefer runs explicitly listing this PR; fall back to pull_request_target
-          # runs with empty pull_requests (fork PRs) for the same head_sha, and pick
-          # the newest matching run (highest id) so force-push-back history does not
+          # A run belongs to this PR when it lists it; fork runs of
+          # pull_request_target list no PRs and are disambiguated by the PR
+          # number encoded in display_title (run-name). Pick the newest
+          # matching run (highest id) so force-push-back history does not
           # hard-fail retriggering.
           # shellcheck disable=SC2016  # $ENV is a jq variable, not shell expansion
-          select_latest='
-            (.workflow_runs | map(select(any(.pull_requests[]; .number == ($ENV.PR_NUMBER | tonumber))))) as $exact
-            | (if ($exact | length) > 0 then $exact
-               else [.workflow_runs[] | select(.event == "pull_request_target" and (.pull_requests | length) == 0)]
-               end)
+          select_latest='[.workflow_runs[] | select(
+            any(.pull_requests[]; .number == ($ENV.PR_NUMBER | tonumber))
+            or (.event == "pull_request_target"
+                and (.pull_requests | length) == 0
+                and ((.display_title // "") == ("review-gate-trusted #" + $ENV.PR_NUMBER))))]
             | if length > 0 then [max_by(.id)] else [] end'
 
           # Observed: a pull_request_target run's head_sha is the PR head, so the head_sha filter finds it.

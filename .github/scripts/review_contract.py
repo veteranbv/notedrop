@@ -922,12 +922,12 @@ def _page_query(key: str) -> str:
 
 
 def _final_query() -> str:
-    """Identity plus the lifecycle count and newest event, re-read after pagination."""
+    """Identity plus the filtered lifecycle count and newest event, re-read after pagination."""
     args, nodes = _CONNECTIONS["timelineItems"]
     return (
         "query($owner: String!, $repo: String!, $pr: Int!) { repository(owner: $owner, "
         f"name: $repo) {{ pullRequest(number: $pr) {{ {_PR_FIELDS} "
-        f"timelineItems(last: 1{args}) {{ totalCount nodes {{ {nodes} }} }} }} }} }}"
+        f"timelineItems(last: 1{args}) {{ filteredCount nodes {{ {nodes} }} }} }} }} }}"
     )
 
 
@@ -1024,15 +1024,19 @@ def collect(gh: GhRunner, repo: str, number: int) -> Snapshot:
     if paginated and not incomplete:
         # Incomplete evidence already blocks with its own reason. Identity
         # alone cannot see a draft/ready flip or a force-push away and back
-        # while later pages were read; the lifecycle count and newest event can.
+        # while later pages were read; the filtered lifecycle count and newest
+        # event can (GitHub's `totalCount` ignores `itemTypes`).
         final = _obj(_graphql(gh, repo, number, _final_query(), None).get("pullRequest"))
         timeline = _obj(final.get("timelineItems"))
+        filtered_count = timeline.get("filteredCount")
         listed = timeline.get("nodes")
         latest = [_obj(n) for n in listed][-1:] if isinstance(listed, list) else []
         seen = nodes["timelineItems"][-1:]
         if (
             _identity(final) != identity
-            or timeline.get("totalCount") != len(nodes["timelineItems"])
+            or isinstance(filtered_count, bool)
+            or not isinstance(filtered_count, int)
+            or filtered_count != len(nodes["timelineItems"])
             or [(n.get("__typename"), n.get("createdAt")) for n in latest]
             != [(n.get("__typename"), n.get("createdAt")) for n in seen]
         ):
