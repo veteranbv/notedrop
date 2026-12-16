@@ -1,22 +1,35 @@
 import errno
+import hashlib
 import json
 import os
 import random
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
+from notedrop import fs
 from notedrop.instructions import AGENT_GUIDE
-from notedrop.store import BODY_LIMIT, REF_LIMIT_COUNT, Error, Store
+from notedrop.store import (
+    ARTIFACT_LIMIT,
+    BODY_LIMIT,
+    MAX_TIMESTAMP_MS,
+    REF_LIMIT_COUNT,
+    REGEX_PATTERN_LIMIT,
+    Error,
+    Store,
+    deterministic_key_id,
+)
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -122,13 +135,17 @@ class MailboxTest(unittest.TestCase):
         self.assertEqual(outside.read_text(), "keep")
 
     def test_failed_publication_never_exposes_partial_message(self):
-        with patch("notedrop.fs.os.link", side_effect=OSError(errno.ENOTSUP, "no links")):
-            with self.assertRaisesRegex(Error, "safely publish"):
-                self.send()
+        with (
+            patch("notedrop.fs.os.link", side_effect=OSError(errno.ENOTSUP, "no links")),
+            self.assertRaisesRegex(Error, "safely publish"),
+        ):
+            self.send()
         self.assertEqual(list(self.messages.iterdir()), [])
-        with patch("notedrop.fs.os.fsync", side_effect=OSError("write failed")):
-            with self.assertRaises(Error):
-                self.send()
+        with (
+            patch("notedrop.fs.os.fsync", side_effect=OSError("write failed")),
+            self.assertRaises(Error),
+        ):
+            self.send()
         self.assertEqual(list(self.messages.iterdir()), [])
 
     def test_visible_final_file_is_complete(self):
@@ -157,9 +174,11 @@ class MailboxTest(unittest.TestCase):
                 raise OSError("directory sync failed")
             real_fsync(fd)
 
-        with patch("notedrop.fs.os.fsync", side_effect=fsync):
-            with self.assertRaisesRegex(Error, "Published .*inspect it before retrying"):
-                self.send()
+        with (
+            patch("notedrop.fs.os.fsync", side_effect=fsync),
+            self.assertRaisesRegex(Error, "Published .*inspect it before retrying"),
+        ):
+            self.send()
         self.assertEqual(len(self.store.scan(self.session).messages), 1)
 
     def test_concurrent_process_sends_preserve_every_message(self):
@@ -742,7 +761,7 @@ class MailboxTest(unittest.TestCase):
         for filename in ("__init__.py", "___", "...", "---", "日本語.txt", "a" * 100 + ".log"):
             with self.subTest(filename=filename):
                 src = self.root / filename
-                src.write_bytes(f"payload-{filename}".encode("utf-8"))
+                src.write_bytes(f"payload-{filename}".encode())
                 info = self.store.attach(self.session, src)
                 self.assertEqual(
                     self.store.fetch_artifact(self.session, info["ref"]),
@@ -987,7 +1006,9 @@ class MailboxTest(unittest.TestCase):
 
     def test_sessions_sorted_by_created_even_with_same_minute_names(self):
         with patch("notedrop.store.datetime") as mock_dt:
-            mock_dt.now.return_value.__format__ = lambda _self, _fmt: "20260101-1200"
+            mock_dt.now.return_value.astimezone.return_value.__format__ = (
+                lambda _self, _fmt: "20260101-1200"
+            )
             with patch("notedrop.store.time.time_ns", return_value=2_000_000_000_000 * 1_000_000):
                 zeta = self.store.new("zeta", "Created later")
             with patch("notedrop.store.time.time_ns", return_value=1_000_000_000_000 * 1_000_000):
@@ -1063,6 +1084,892 @@ class MailboxTest(unittest.TestCase):
         self.assertEqual(self.store.search(self.session, "match", tail=0).messages, [])
         with self.assertRaises(Error):
             self.store.search(self.session, "match", tail=-1)
+
+    def test_publish_preserves_primary_exceptions_and_closes_fd_on_fdopen_error(self):
+        pub_dir = self.root / "pub-edge"
+        pub_dir.mkdir()
+        (pub_dir / "taken.json").write_text("{}", encoding="utf-8")
+        fd = os.open(pub_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            # FileExistsError must not be masked by a cleanup unlink error.
+            with (
+                patch("notedrop.fs.os.unlink", side_effect=OSError(errno.EIO, "unlink failed")),
+                self.assertRaises(FileExistsError),
+            ):
+                fs.publish(fd, "taken.json", b"{}")
+
+            # Post-publish durability error must not be masked by a cleanup unlink error.
+            real_fsync = os.fsync
+            calls = 0
+
+            def fail_dir_fsync(target_fd):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise OSError(errno.EIO, "dir fsync failed")
+                real_fsync(target_fd)
+
+            with (
+                patch("notedrop.fs.os.fsync", side_effect=fail_dir_fsync),
+                patch("notedrop.fs.os.unlink", side_effect=OSError(errno.EIO, "unlink failed")),
+                self.assertRaisesRegex(Error, "Published .*durability confirmation failed"),
+            ):
+                fs.publish(fd, "durability.json", b"{}")
+
+            # Cleanup failure with no primary error reports published=True, link_attempted=True.
+            with (
+                patch("notedrop.fs.os.unlink", side_effect=OSError(errno.EIO, "unlink failed")),
+                self.assertRaisesRegex(Error, "published=True, link_attempted=True"),
+            ):
+                fs.publish(fd, "cleanup-only.json", b"{}")
+
+            # Failure in os.fdopen closes raw fd and removes temp file cleanly.
+            closed_fds: list[int] = []
+            real_close = os.close
+
+            def track_close(target_fd):
+                closed_fds.append(target_fd)
+                return real_close(target_fd)
+
+            before_names = set(os.listdir(pub_dir))
+            with (
+                patch("notedrop.fs.os.fdopen", side_effect=OSError(errno.ENOMEM, "fdopen fail")),
+                patch("notedrop.fs.os.close", side_effect=track_close),
+                self.assertRaisesRegex(Error, "Could not safely publish"),
+            ):
+                fs.publish(fd, "fdopen-fail.json", b"{}")
+            self.assertTrue(closed_fds)
+            self.assertEqual(set(os.listdir(pub_dir)), before_names)
+        finally:
+            os.close(fd)
+
+    def test_write_output_file_atomic_no_hardlink_clobber_and_clean_nonreg_errors(self):
+        out_dir = self.root / "out-atomic"
+        out_dir.mkdir()
+        orig = out_dir / "orig.txt"
+        orig.write_bytes(b"keep-original-bytes")
+        os.chmod(orig, 0o644)
+        hardlink = out_dir / "hardlink.txt"
+        os.link(orig, hardlink)
+
+        # force=True atomically replaces with a fresh 0o600 inode; hardlinked target is intact.
+        fs.write_output_file(hardlink, b"new-payload", force=True)
+        self.assertEqual(orig.read_bytes(), b"keep-original-bytes")
+        self.assertEqual(hardlink.read_bytes(), b"new-payload")
+        self.assertEqual(stat.S_IMODE(os.stat(hardlink).st_mode), 0o600)
+        self.assertNotEqual(os.stat(orig).st_ino, os.stat(hardlink).st_ino)
+
+        # Failure during force=True write leaves original file intact and no .tmp files.
+        with (
+            patch("notedrop.fs.os.fsync", side_effect=OSError(errno.ENOSPC, "disk full")),
+            self.assertRaises(OSError),
+        ):
+            fs.write_output_file(hardlink, b"partial-fail", force=True)
+        self.assertEqual(hardlink.read_bytes(), b"new-payload")
+        self.assertFalse(any(p.name.endswith(".tmp") for p in out_dir.iterdir()))
+
+        # Failure during force=False write leaves no partial output file and no .tmp files.
+        fresh = out_dir / "fresh.txt"
+        with (
+            patch("notedrop.fs.os.fsync", side_effect=OSError(errno.ENOSPC, "disk full")),
+            self.assertRaises(OSError),
+        ):
+            fs.write_output_file(fresh, b"partial-fail", force=False)
+        self.assertFalse(fresh.exists())
+        self.assertFalse(any(p.name.endswith(".tmp") for p in out_dir.iterdir()))
+
+        # Non-regular targets (symlink, broken symlink, FIFO, directory) never suggest --force.
+        sym = out_dir / "sym.txt"
+        sym.symlink_to(orig)
+        broken_sym = out_dir / "broken.txt"
+        broken_sym.symlink_to(out_dir / "missing-target.txt")
+        fifo = out_dir / "pipe.fifo"
+        os.mkfifo(fifo)
+        subdir = out_dir / "subdir"
+        subdir.mkdir()
+
+        for target in (sym, broken_sym, fifo, subdir):
+            for force_flag in (False, True):
+                with self.subTest(target=target.name, force=force_flag):
+                    with self.assertRaises(Error) as ctx:
+                        fs.write_output_file(target, b"x", force=force_flag)
+                    self.assertIn("not a regular file", str(ctx.exception))
+                    self.assertNotIn("--force", str(ctx.exception))
+        self.assertEqual(orig.read_bytes(), b"keep-original-bytes")
+
+    def test_read_regular_file_and_attach_refuse_symlinks(self):
+        secret = self.root / "secret.txt"
+        secret.write_bytes(b"sensitive-content")
+        link = self.root / "link-to-secret.txt"
+        link.symlink_to(secret)
+        with self.assertRaisesRegex(Error, "symlink"):
+            fs.read_regular_file(link, 1024)
+        with self.assertRaisesRegex(Error, "symlink"):
+            self.store.attach(self.session, link)
+        with self.assertRaisesRegex(Error, "symlink"):
+            self.send("Try symlink attach", attachments=[link])
+        self.assertFalse((self.path / "artifacts").exists())
+
+    def test_directory_create_uses_0700_parents_and_fsyncs_mkdir(self):
+        nested_root = self.root / "p1" / "p2" / "p3"
+        fsync_calls = 0
+        real_fsync = os.fsync
+
+        def count_fsync(target_fd):
+            nonlocal fsync_calls
+            fsync_calls += 1
+            return real_fsync(target_fd)
+
+        with (
+            patch("notedrop.fs.os.fsync", side_effect=count_fsync),
+            fs.directory(nested_root, "child", create=True),
+        ):
+            pass
+
+        for path in (
+            self.root / "p1",
+            self.root / "p1" / "p2",
+            nested_root,
+            nested_root / "child",
+        ):
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o700)
+        # Three missing root ancestors + one child dir = 4 parent directory fsyncs.
+        self.assertEqual(fsync_calls, 4)
+
+    def test_dir_fingerprint_tracks_mode_and_ctime(self):
+        fp_dir = self.root / "fp-mode"
+        fp_dir.mkdir()
+        target = fp_dir / "msg.json"
+        target.write_text("{}", encoding="utf-8")
+        os.chmod(target, 0o000)
+        fd = os.open(fp_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            before = fs.dir_fingerprint(fd, ".json")
+            os.chmod(target, 0o600)
+            after = fs.dir_fingerprint(fd, ".json")
+        finally:
+            os.close(fd)
+        self.assertNotEqual(before, after)
+        entry = next(iter(after))
+        self.assertEqual(len(entry), 6)
+
+    def test_paths_overlap_reverse_case_and_normalization_and_root_id(self):
+        # Reverse containment (home inside state_home) must be rejected.
+        with self.assertRaises(Error):
+            Store(self.root / "outer-state" / "mail", self.root / "outer-state")
+        # Equal paths must be rejected.
+        with self.assertRaises(Error):
+            Store(self.store.home, self.store.home)
+        # Sibling prefix must be allowed.
+        sibling = Store(self.root / "mail", self.root / "mail2")
+        self.assertFalse(fs.paths_overlap(sibling.home, sibling.state_home))
+
+        # On case-insensitive volumes (macOS APFS), case variants overlap and share root_id.
+        cap_dir = self.root / "CaseMail"
+        cap_dir.mkdir()
+        low_dir = self.root / "casemail"
+        if low_dir.exists() and os.path.samefile(cap_dir, low_dir):
+            with self.assertRaises(Error):
+                Store(cap_dir, low_dir / "state")
+            with self.assertRaises(Error):
+                Store(self.root / "FutureMail", self.root / "futuremail" / "state")
+            s1 = Store(cap_dir, self.root / "s1")
+            s2 = Store(low_dir, self.root / "s2")
+            self.assertEqual(s1.home, s2.home)
+            self.assertEqual(s1.root_id, s2.root_id)
+
+            nfc_dir = self.root / unicodedata.normalize("NFC", "café-mail")
+            nfd_dir = self.root / unicodedata.normalize("NFD", "café-mail")
+            nfc_dir.mkdir()
+            if nfd_dir.exists() and os.path.samefile(nfc_dir, nfd_dir):
+                with self.assertRaises(Error):
+                    Store(nfc_dir, nfd_dir / "state")
+                sn1 = Store(nfc_dir, self.root / "sn1")
+                sn2 = Store(nfd_dir, self.root / "sn2")
+                self.assertEqual(sn1.root_id, sn2.root_id)
+
+        # Post-init symlink swap redirecting state_home into home is caught by doctor() and ack().
+        post_home = self.root / "post-mail"
+        post_state_parent = self.root / "post-state-parent"
+        post_store = Store(post_home, post_state_parent / "state")
+        post_sess = post_store.new("post-overlap", "test")
+        msg = post_store.send(post_sess, "alice", "bob", "hi")
+        post_state_parent.symlink_to(post_home, target_is_directory=True)
+        doc = post_store.doctor(session=post_sess, reader="bob")
+        self.assertFalse(doc["state_outside_home"])
+        self.assertFalse(doc["ok"])
+        self.assertTrue(any("overlaps" in issue for issue in doc["issues"]))
+        with self.assertRaisesRegex(Error, "NOTEDROP_STATE_HOME"):
+            post_store.ack(post_sess, "bob", [msg["id"]])
+
+    def test_wait_validation_and_messages_fingerprint_session_check(self):
+        for bad_timeout in (float("nan"), float("inf"), float("-inf"), -1, True):
+            with self.subTest(timeout=bad_timeout), self.assertRaises(Error):
+                self.store.wait(self.session, "bob", timeout=bad_timeout)
+        for bad_interval in (float("nan"), float("inf"), 0.01, 61.0, False):
+            with self.subTest(interval=bad_interval), self.assertRaises(Error):
+                self.store.wait(self.session, "bob", interval=bad_interval)
+        for bad_settle in (float("nan"), float("inf"), -0.1, 31.0, True):
+            with self.subTest(settle=bad_settle), self.assertRaises(Error):
+                self.store.wait(self.session, "bob", settle=bad_settle)
+        with self.assertRaisesRegex(Error, "Invalid session name"):
+            self.store.messages_fingerprint("not-a-session")
+
+    def test_wait_does_not_swallow_conflict_or_corruption_during_settle(self):
+        real_sleep = time.sleep
+        sent_msg = None
+        injected = False
+
+        def inject_conflict(seconds):
+            nonlocal sent_msg, injected
+            if sent_msg is None:
+                sent_msg = self.send("Original for settle conflict")
+            elif not injected:
+                injected = True
+                self.write_record(dict(sent_msg, body="Conflicting copy"), "conflict.json")
+            real_sleep(min(seconds, 0.01))
+
+        with patch("notedrop.store.time.sleep", side_effect=inject_conflict):
+            snap, timed_out = self.store.wait(
+                self.session, "bob", timeout=1.0, interval=0.05, settle=0.05
+            )
+        self.assertFalse(timed_out)
+        self.assertEqual(snap.messages, [])
+        self.assertTrue(any("Conflicting contents" in w for w in snap.warnings))
+
+        # Also test concurrent ack + brand-new corrupt file arriving during Branch A settle.
+        sess2 = self.store.new("settle-ack-bad", "test")
+        msgs2 = self.store.session_path(sess2) / "messages"
+        m2 = None
+        acked_and_corrupted = False
+
+        def ack_and_corrupt(seconds):
+            nonlocal m2, acked_and_corrupted
+            if m2 is None:
+                m2 = self.store.send(sess2, "alice", "bob", "Will be acked")
+            elif not acked_and_corrupted:
+                acked_and_corrupted = True
+                self.store.ack(sess2, "bob", [m2["id"]])
+                (msgs2 / "late-corrupt.json").write_text("{", encoding="utf-8")
+            real_sleep(min(seconds, 0.01))
+
+        with patch("notedrop.store.time.sleep", side_effect=ack_and_corrupt):
+            snap2, timed_out2 = self.store.wait(
+                sess2, "bob", timeout=1.0, interval=0.05, settle=0.05
+            )
+        self.assertFalse(timed_out2)
+        self.assertEqual(snap2.messages, [])
+        self.assertTrue(any("late-corrupt.json" in w for w in snap2.warnings))
+
+    def test_wait_unrelated_churn_truncated_settle_warning_prune_and_pacing(self):
+        real_sleep = time.sleep
+
+        # F-8a: unchanged bad.json wakes with exit 3 even under continuous unrelated traffic.
+        sess_a = self.store.new("wait-f8a", "test")
+        msgs_a = self.store.session_path(sess_a) / "messages"
+        step_a = 0
+
+        def sleep_f8a(seconds):
+            nonlocal step_a
+            step_a += 1
+            if step_a == 1:
+                (msgs_a / "bad.json").write_text("{", encoding="utf-8")
+            else:
+                self.store.send(sess_a, "alice", "carol", f"unrelated-{step_a}")
+            real_sleep(min(seconds, 0.01))
+
+        with patch("notedrop.store.time.sleep", side_effect=sleep_f8a):
+            snap_a, timed_out_a = self.store.wait(
+                sess_a, "bob", timeout=1.0, interval=0.05, settle=0.04
+            )
+        self.assertFalse(timed_out_a)
+        self.assertEqual(snap_a.messages, [])
+        self.assertTrue(any("bad.json" in w for w in snap_a.warnings))
+
+        # F-8b: warning arriving with remaining < settle_window times out cleanly (exit 4).
+        sess_b = self.store.new("wait-f8b", "test")
+        msgs_b = self.store.session_path(sess_b) / "messages"
+        dropped_b = False
+
+        def sleep_f8b(seconds):
+            nonlocal dropped_b
+            if not dropped_b:
+                dropped_b = True
+                real_sleep(0.08)
+                (msgs_b / "partial.json").write_text("{", encoding="utf-8")
+            else:
+                real_sleep(seconds)
+
+        with patch("notedrop.store.time.sleep", side_effect=sleep_f8b):
+            snap_b, timed_out_b = self.store.wait(
+                sess_b, "bob", timeout=0.12, interval=0.05, settle=0.5
+            )
+        self.assertTrue(timed_out_b)
+        self.assertEqual(snap_b.messages, [])
+
+        # F-8c: resolved-then-recurred warning wakes cleanly because known_warnings is pruned.
+        sess_c = self.store.new("wait-f8c", "test")
+        msgs_c = self.store.session_path(sess_c) / "messages"
+        bad_c = msgs_c / "bad.json"
+        bad_c.write_text("{", encoding="utf-8")
+        step_c = 0
+
+        def sleep_f8c(seconds):
+            nonlocal step_c
+            step_c += 1
+            if step_c == 1:
+                bad_c.unlink()
+            elif step_c == 2:
+                bad_c.write_text("{", encoding="utf-8")
+            real_sleep(min(seconds, 0.01))
+
+        with patch("notedrop.store.time.sleep", side_effect=sleep_f8c):
+            snap_c, timed_out_c = self.store.wait(
+                sess_c, "bob", timeout=1.0, interval=0.05, settle=0.02
+            )
+        self.assertFalse(timed_out_c)
+        self.assertEqual(snap_c.messages, [])
+        self.assertTrue(any("bad.json" in w for w in snap_c.warnings))
+
+        # F-17 / SEC-12: continuous unrelated churn is paced by interval (no 0ms CPU spin).
+        sess_p = self.store.new("wait-pace", "test")
+        scan_count = 0
+        real_scan = self.store.scan
+
+        def count_scan(s):
+            nonlocal scan_count
+            scan_count += 1
+            self.store.send(s, "alice", "carol", f"churn-{scan_count}")
+            return real_scan(s)
+
+        with patch.object(self.store, "scan", side_effect=count_scan):
+            snap_p, timed_out_p = self.store.wait(
+                sess_p, "bob", timeout=0.14, interval=0.05, settle=0.0
+            )
+        self.assertTrue(timed_out_p)
+        self.assertEqual(snap_p.messages, [])
+        self.assertLessEqual(scan_count, 8)
+
+    def test_scan_deduplicates_ts_only_duplicates_with_min_ts_and_conflicts_on_diffs(self):
+        # Identical payload differing only in ts resolves deterministically to min(ts) regardless of order.
+        base = self.send("Same keyed body", key="crdt-key")
+        earlier_ts = base["ts"] - 5000
+        later_ts = base["ts"] + 5000
+        # Test both filename orderings (a-early vs z-early).
+        self.write_record(dict(base, ts=later_ts), "000-later.json")
+        self.write_record(dict(base, ts=earlier_ts), "zzz-earlier.json")
+        snap = self.store.scan(self.session)
+        self.assertEqual(snap.warnings, [])
+        self.assertEqual(snap.conflicts, frozenset())
+        self.assertEqual(len(snap.messages), 1)
+        self.assertEqual(snap.messages[0]["ts"], earlier_ts)
+
+        # Schema-version mismatch (v1 vs v2) with same ID still conflicts.
+        v1_id = uuid.uuid4().hex
+        v1_rec = {
+            "v": 1,
+            "id": v1_id,
+            "session": self.session,
+            "ts": 1700000000000,
+            "from": "alice",
+            "to": "bob",
+            "thread": v1_id,
+            "in_reply_to": None,
+            "body": "Same text",
+        }
+        v2_rec = {
+            "v": 2,
+            "id": v1_id,
+            "session": self.session,
+            "ts": 1700000000000,
+            "from": "alice",
+            "to": ["bob"],
+            "thread": v1_id,
+            "in_reply_to": None,
+            "kind": "note",
+            "subject": None,
+            "refs": [],
+            "body": "Same text",
+        }
+        self.write_record(v1_rec, "ver1.json")
+        self.write_record(v2_rec, "ver2.json")
+        snap2 = self.store.scan(self.session)
+        self.assertIn(v1_id, snap2.conflicts)
+        self.assertNotIn(v1_id, {m["id"] for m in snap2.messages})
+
+    def test_keyed_send_hardening_spoof_precheck_fallback_conflicts_and_dedupe_refs(self):
+        # Warning-substring filename spoof must NOT block keyed send.
+        spoof_id = deterministic_key_id(self.session, "alice", "spoof-key")
+        (self.messages / f"Conflicting contents for message {spoof_id};.json").write_text(
+            "{", encoding="utf-8"
+        )
+        sent, warnings = self.store.send_with_warnings(
+            self.session, "alice", "bob", "Not conflicted", key="spoof-key"
+        )
+        self.assertEqual(sent["id"], spoof_id)
+        self.assertTrue(warnings)
+
+        # Pre-existing corrupt keyed file rejects BEFORE publishing any attachments.
+        corrupt_id = deterministic_key_id(self.session, "alice", "corrupt-key")
+        (self.messages / f"{corrupt_id}.json").write_text("{", encoding="utf-8")
+        att = self.root / "orphan-check.bin"
+        att.write_bytes(b"must-not-be-orphaned")
+        with self.assertRaises(Error):
+            self.send("Corrupt keyed", key="corrupt-key", attachments=[att])
+        self.assertFalse((self.path / "artifacts").exists())
+
+        # Pre-existing <keyed_id>.json holding a valid message with a different ID must fail.
+        wrong_id_key = deterministic_key_id(self.session, "alice", "wrong-id-key")
+        other_id = "1" * 32
+        thread_id = "2" * 32
+        self.write_record(
+            {
+                "v": 2,
+                "id": other_id,
+                "session": self.session,
+                "ts": 1700000000000,
+                "from": "alice",
+                "to": ["bob"],
+                "thread": thread_id,
+                "in_reply_to": None,
+                "kind": "note",
+                "subject": None,
+                "refs": [],
+                "body": "matching body",
+            },
+            f"{wrong_id_key}.json",
+        )
+        with self.assertRaisesRegex(Error, "unrelated message"):
+            self.send("matching body", thread=thread_id, key="wrong-id-key", attachments=[att])
+        self.assertFalse((self.path / "artifacts").exists())
+
+        # FileExistsError fallback rejects if message_id is conflicted in post-scan.
+        race_key_id = deterministic_key_id(self.session, "alice", "race-conflict")
+        real_publish = fs.publish
+
+        def racing_conflict_publish(fd, name, content):
+            if name == f"{race_key_id}.json":
+                rec = json.loads(content.decode("utf-8"))
+                self.write_record(rec, f"{race_key_id}.json")
+                self.write_record(dict(rec, body="conflicting-body"), "peer-conflict.json")
+                raise FileExistsError(name)
+            return real_publish(fd, name, content)
+
+        with (
+            patch("notedrop.store.publish", side_effect=racing_conflict_publish),
+            self.assertRaisesRegex(Error, "conflicted message"),
+        ):
+            self.send("race body", key="race-conflict")
+
+        # Post-publish race where a conflicting copy arrives between scan() and publish().
+        post_race_id = deterministic_key_id(self.session, "alice", "post-race-conflict")
+
+        def racing_post_publish(fd, name, content):
+            real_publish(fd, name, content)
+            if name == f"{post_race_id}.json":
+                rec = json.loads(content.decode("utf-8"))
+                self.write_record(dict(rec, body="conflicting-other"), "late-conflict.json")
+
+        with (
+            patch("notedrop.store.publish", side_effect=racing_post_publish),
+            self.assertRaisesRegex(Error, "conflicted message"),
+        ):
+            self.send("post race body", key="post-race-conflict")
+
+        # Pre-check existing artifact digest conflict prevents orphaning attachment #1.
+        good_att = self.root / "first-clean.txt"
+        good_att.write_bytes(b"first-clean-bytes")
+        clash_att = self.root / "clash.txt"
+        clash_att.write_bytes(b"clash-real-bytes")
+        clash_name = f"{hashlib.sha256(b'clash-real-bytes').hexdigest()[:16]}-clash.txt"
+        art_dir = self.path / "artifacts"
+        art_dir.mkdir(exist_ok=True)
+        (art_dir / clash_name).write_bytes(b"corrupted-different-bytes")
+        before_arts = set(os.listdir(art_dir))
+        with self.assertRaisesRegex(Error, "Conflicting artifact"):
+            self.send("Conflict precheck", attachments=[good_att, clash_att])
+        self.assertEqual(set(os.listdir(art_dir)), before_arts)
+
+        # Missing messages/ rejects BEFORE writing any attachment (M4-2).
+        sess_no_msg = self.store.new("no-messages-dir", "test")
+        (self.store.session_path(sess_no_msg) / "messages").rmdir()
+        with self.assertRaises(FileNotFoundError):
+            self.store.send(sess_no_msg, "alice", "bob", "hi", attachments=[good_att])
+        self.assertFalse((self.store.session_path(sess_no_msg) / "artifacts").exists())
+
+        # Duplicate refs and attachments are deduplicated while preserving order.
+        deduped = self.send(
+            "Dedupe refs",
+            refs=["src/a.py@1", "src/b.py@2", "src/a.py@1"],
+            attachments=[good_att, good_att],
+        )
+        expected_art_ref = (
+            f"artifact:{hashlib.sha256(b'first-clean-bytes').hexdigest()[:16]}-first-clean.txt"
+        )
+        self.assertEqual(deduped["refs"], ["src/a.py@1", "src/b.py@2", expected_art_ref])
+
+    def test_artifact_case_normalization_and_on_disk_ref_match(self):
+        # New artifacts are lowercased so Report.txt and report.txt cannot diverge.
+        upper = self.root / "Report.txt"
+        upper.write_bytes(b"same-report-bytes")
+        info = self.store.attach(self.session, upper)
+        self.assertTrue(info["name"].endswith("-report.txt"))
+        self.assertIn(info["name"], os.listdir(self.path / "artifacts"))
+
+        # Legacy uppercase artifact on disk: re-attaching identical bytes on case-insensitive FS
+        # returns the exact on-disk filename so cross-OS fetches never break.
+        legacy_data = b"legacy-uppercase-payload"
+        legacy_name = f"{hashlib.sha256(legacy_data).hexdigest()[:16]}-LegacyDoc.txt"
+        art_dir = self.path / "artifacts"
+        art_dir.mkdir(exist_ok=True)
+        (art_dir / legacy_name).write_bytes(legacy_data)
+        src = self.root / "legacydoc.txt"
+        src.write_bytes(legacy_data)
+        reattached = self.store.attach(self.session, src)
+        self.assertIn(reattached["name"], os.listdir(art_dir))
+        self.assertEqual(self.store.fetch_artifact(self.session, reattached["ref"]), legacy_data)
+
+    def test_ack_empty_guard_prevalidation_fsync_and_ack_matching_resilience(self):
+        # Empty ack creates no state directory.
+        warnings = self.store.ack(self.session, "bob", [])
+        self.assertEqual(warnings, [])
+        self.assertFalse(self.store.state_home.exists())
+
+        m1 = self.send("First message")
+        m2 = self.send("Second message")
+        rdir = self.store.state_home / self.store.root_id / self.session / "bob"
+        rdir.mkdir(parents=True)
+        (rdir / m2["id"]).write_bytes(b"corrupt")
+
+        # Multi-ID explicit ack pre-validates m2 before creating m1.
+        with self.assertRaises(Error):
+            self.store.ack(self.session, "bob", [m1["id"], m2["id"]])
+        self.assertFalse((rdir / m1["id"]).exists())
+
+        # If a mid-loop error occurs after m1 is created, finally still calls os.fsync(fd).
+        m3 = self.send("Third message")
+        real_touch = fs.touch_exclusive
+        real_fsync = os.fsync
+        fsync_calls = 0
+
+        def count_fsync(target_fd):
+            nonlocal fsync_calls
+            fsync_calls += 1
+            return real_fsync(target_fd)
+
+        def fail_second_touch(fd, name):
+            if name == m3["id"]:
+                raise OSError(errno.EIO, "simulated disk error")
+            return real_touch(fd, name)
+
+        with (
+            patch("notedrop.store.touch_exclusive", side_effect=fail_second_touch),
+            patch("notedrop.store.os.fsync", side_effect=count_fsync),
+            self.assertRaises(OSError),
+        ):
+            self.store.ack(self.session, "bob", [m1["id"], m3["id"]])
+        self.assertTrue((rdir / m1["id"]).exists())
+        self.assertGreaterEqual(fsync_calls, 1)
+
+        # Reset m1 receipt and verify ack_matching skips corrupt m2, acks m1 & m3 in 1 scan.
+        (rdir / m1["id"]).unlink()
+        with patch.object(self.store, "scan", wraps=self.store.scan) as scan_mock:
+            acked, ack_warnings = self.store.ack_matching(self.session, "bob")
+        self.assertEqual(scan_mock.call_count, 1)
+        self.assertEqual(set(acked), {m1["id"], m3["id"]})
+        self.assertTrue(any(m2["id"] in w for w in ack_warnings))
+        self.assertEqual(self.ids(reader="bob"), {m2["id"]})
+
+    def test_new_fsync_timestamp_bounds_session_md_isolation_and_sessions_messages_check(self):
+        # Out-of-range timestamps rejected before creating sessions or messages.
+        before_sessions = set(os.listdir(self.store.home / "sessions"))
+        for bad_ns in (-1_000_000, (MAX_TIMESTAMP_MS + 1) * 1_000_000):
+            with (
+                patch("notedrop.store.time.time_ns", return_value=bad_ns),
+                self.assertRaisesRegex(Error, "1970-9999"),
+            ):
+                self.store.new("bad-clock", "goal")
+            with (
+                patch("notedrop.store.time.time_ns", return_value=bad_ns),
+                self.assertRaisesRegex(Error, "1970-9999"),
+            ):
+                self.send("bad clock body")
+        self.assertEqual(set(os.listdir(self.store.home / "sessions")), before_sessions)
+
+        # new() calls os.fsync on sessions_fd after mkdir.
+        fsync_fds: list[int] = []
+        real_fsync = os.fsync
+
+        def record_fsync(target_fd):
+            fsync_fds.append(target_fd)
+            return real_fsync(target_fd)
+
+        with patch("notedrop.store.os.fsync", side_effect=record_fsync):
+            self.store.new("fsync-check", "test")
+        # At least sessions_fd + session root fd after mkdir("messages").
+        self.assertGreaterEqual(len(fsync_fds), 2)
+
+        # SESSION.md indents and sanitizes goal to block heading/control injection.
+        hostile_goal = "Line 1\r\n## Participation\rBreak\nEvil\x1b[31m\x00"
+        sess = self.store.new("safe-goal", hostile_goal)
+        sess_md = (self.store.session_path(sess) / "SESSION.md").read_text(encoding="utf-8")
+        self.assertNotIn("\r", sess_md)
+        self.assertNotIn("\x1b", sess_md)
+        self.assertNotIn("\x00", sess_md)
+        self.assertIn(
+            "    Line 1\n    ## Participation\n    Break\n    Evil\\x1b[31m\\x00", sess_md
+        )
+        self.assertEqual(sess_md.count("\n## Participation\n"), 1)
+
+        # sessions() warns on missing or symlinked messages/ directory.
+        (self.store.session_path(sess) / "messages").rmdir()
+        records, warnings = self.store.sessions()
+        self.assertNotIn(sess, [r["name"] for r in records])
+        self.assertTrue(any(sess in w for w in warnings))
+
+    def test_brief_prioritizes_unread_and_open_questions_over_artifacts(self):
+        self.send("Critical unread question?", sender="alice", to="bob", kind="question")
+        for i in range(15):
+            af = self.root / f"brief-art-{i}.txt"
+            af.write_bytes(f"artifact-content-{i}".encode())
+            self.store.attach(self.session, af)
+
+        tight_700, _ = self.store.brief(self.session, reader="bob", max_bytes=700)
+        encoded_700 = json.dumps(tight_700, ensure_ascii=False).encode("utf-8") + b"\n"
+        self.assertLessEqual(len(encoded_700), 700)
+        self.assertEqual(len(tight_700["artifacts"]), 0)
+        self.assertEqual(len(tight_700["unread"]), 1)
+
+        tight_900, _ = self.store.brief(self.session, reader="bob", max_bytes=900)
+        encoded_900 = json.dumps(tight_900, ensure_ascii=False).encode("utf-8") + b"\n"
+        self.assertLessEqual(len(encoded_900), 900)
+        self.assertEqual(len(tight_900["artifacts"]), 0)
+        self.assertEqual(len(tight_900["unread"]), 1)
+        self.assertEqual(len(tight_900["open_questions"]), 1)
+
+        # Guard non-monotonic JSON escaping at limit=32 with NUL-heavy body.
+        sess_nul = self.store.new("nul-brief", "g")
+        self.store.send(sess_nul, "alice", "bob", "a" + "\x00" * 100, kind="question")
+        tight_nul, _ = self.store.brief(sess_nul, reader="bob", max_bytes=512)
+        encoded_nul = json.dumps(tight_nul, ensure_ascii=False).encode("utf-8") + b"\n"
+        self.assertLessEqual(len(encoded_nul), 512)
+
+    def test_validate_message_rejects_self_reply_and_unicode_line_separators(self):
+        # Self-reply file is rejected by scan() and never hides open questions.
+        self_id = uuid.uuid4().hex
+        self.write_record(
+            {
+                "v": 2,
+                "id": self_id,
+                "session": self.session,
+                "ts": 1700000000000,
+                "from": "alice",
+                "to": ["bob"],
+                "thread": self_id,
+                "in_reply_to": self_id,
+                "kind": "question",
+                "subject": "Self reply",
+                "refs": [],
+                "body": "Invalid self reply",
+            }
+        )
+        snap = self.store.scan(self.session)
+        self.assertEqual(snap.messages, [])
+        self.assertTrue(any("cannot reply to itself" in w for w in snap.warnings))
+
+        # Keyed send whose deterministic ID matches parent is rejected before publishing.
+        keyed_parent = deterministic_key_id(self.session, "alice", "self-key")
+        with self.assertRaisesRegex(Error, "cannot reply to itself"):
+            self.send("nope", thread=keyed_parent, parent=keyed_parent, key="self-key")
+
+        # NUL and Unicode line separators rejected in subject and refs.
+        for bad_char in (
+            "\x00",
+            "\x0b",
+            "\x0c",
+            "\x1c",
+            "\x1d",
+            "\x1e",
+            "\x85",
+            "\u2028",
+            "\u2029",
+        ):
+            with self.subTest(char=repr(bad_char)):
+                with self.assertRaisesRegex(Error, "single line"):
+                    self.send("body", subject=f"a{bad_char}b")
+                with self.assertRaisesRegex(Error, "single line"):
+                    self.send("body", refs=[f"ref{bad_char}x"])
+
+    def test_doctor_artifacts_oversized_session_docs_symlinks_and_search_regex_cap(self):
+        # Oversized artifact emits warning instead of listing as valid.
+        art_dir = self.path / "artifacts"
+        art_dir.mkdir()
+        oversized = art_dir / f"{'0' * 16}-huge.bin"
+        oversized.write_bytes(b"x" * (ARTIFACT_LIMIT + 1))
+        items, warnings = self.store.artifacts(self.session)
+        self.assertEqual(items, [])
+        self.assertTrue(any("exceeds" in w for w in warnings))
+
+        # doctor() detects session-root .tmp, tampered AGENTS.md, and symlinked SESSION.md.
+        (self.path / ".root.tmp").write_text("partial", encoding="utf-8")
+        (self.path / "AGENTS.md").write_text("TAMPERED", encoding="utf-8")
+        outside = self.root / "outside-doc.md"
+        outside.write_text("secret", encoding="utf-8")
+        (self.path / "SESSION.md").unlink()
+        (self.path / "SESSION.md").symlink_to(outside)
+
+        doc = self.store.doctor(session=self.session, reader="bob")
+        self.assertFalse(doc["ok"])
+        self.assertIn("session/.root.tmp", doc["tmp_files"])
+        self.assertTrue(any("SESSION.md:" in i for i in doc["issues"]))
+        self.assertTrue(any("AGENTS.md differs" in i for i in doc["issues"]))
+        self.assertTrue(any("exceeds" in i for i in doc["issues"]))
+
+        # doctor() catches symlinked artifacts/ and receipt dirs as issues instead of crashing.
+        shutil.rmtree(art_dir)
+        ext_dir = self.root / "ext-dir"
+        ext_dir.mkdir()
+        art_dir.symlink_to(ext_dir, target_is_directory=True)
+        receipt_parent = self.store.state_home / self.store.root_id / self.session
+        receipt_parent.mkdir(parents=True)
+        (receipt_parent / "bob").symlink_to(ext_dir, target_is_directory=True)
+
+        doc2 = self.store.doctor(session=self.session, reader="bob")
+        self.assertFalse(doc2["ok"])
+        self.assertTrue(any("artifacts directory:" in i for i in doc2["issues"]))
+        self.assertTrue(any("receipt directory:" in i for i in doc2["issues"]))
+
+        # doctor() reports corrupt and stray entries in receipt dir without mutating state_home.
+        sess_r = self.store.new("doc-receipts", "test")
+        rdir = self.store.state_home / self.store.root_id / sess_r / "bob"
+        rdir.mkdir(parents=True)
+        (rdir / ("a" * 32)).write_bytes(b"corrupt-orphan-receipt")
+        (rdir / "stray-note.txt").write_bytes(b"")
+        doc_r = self.store.doctor(session=sess_r, reader="bob")
+        self.assertFalse(doc_r["ok"])
+        self.assertTrue(any("Invalid receipt" in i for i in doc_r["issues"]))
+        self.assertTrue(any("Stray receipt entry" in i for i in doc_r["issues"]))
+
+        # doctor() rejects invalid reader aliases cleanly instead of swallowing Error.
+        for bad_reader in ("all", "../evil", "UPPER"):
+            with self.subTest(bad_reader=bad_reader):
+                with self.assertRaises(Error):
+                    self.store.doctor(session=self.session, reader=bad_reader)
+                with self.assertRaises(Error):
+                    self.store.doctor(session=None, reader=bad_reader)
+
+        # search --regex caps overly long patterns cleanly.
+        with self.assertRaisesRegex(Error, f"exceeds {REGEX_PATTERN_LIMIT}"):
+            self.store.search(self.session, "a" * (REGEX_PATTERN_LIMIT + 1), regex=True)
+
+    def test_wait_immediate_wakeup_third_settle_mid_scan_and_preexisting_bad_churn(self):
+        # 1. Third-settle arrival does not incur an extra interval sleep.
+        sess1 = self.store.new("wait-3rd-wake", "test")
+        msgs1 = self.store.session_path(sess1) / "messages"
+        sleeps1: list[float] = []
+        valid_msg = None
+
+        def sleep_3rd(seconds):
+            nonlocal valid_msg
+            sleeps1.append(seconds)
+            step = len(sleeps1)
+            if step == 1:
+                (msgs1 / "syncing.json").write_text("{", encoding="utf-8")
+            elif step in (2, 3):
+                (msgs1 / "syncing.json").write_text("{" * step, encoding="utf-8")
+            elif step == 4:
+                (msgs1 / "syncing.json").write_text("{" * step, encoding="utf-8")
+                valid_msg = self.store.send(sess1, "alice", "bob", "Arrived on 3rd settle")
+
+        with patch("notedrop.store.time.sleep", side_effect=sleep_3rd):
+            snap1, timed_out1 = self.store.wait(
+                sess1, "bob", timeout=0.0, interval=30.0, settle=0.02
+            )
+        self.assertFalse(timed_out1)
+        self.assertIsNotNone(valid_msg)
+        self.assertEqual([m["id"] for m in snap1.messages], [valid_msg["id"]])
+        self.assertEqual(sleeps1, [30.0, 0.02, 0.02, 0.02, 0.02])
+
+        # 2. Mid-scan arrival during an unrelated-message scan wakes immediately without interval sleep.
+        sess2 = self.store.new("wait-mid-scan", "test")
+        sleeps2: list[float] = []
+        real_inbox = self.store.inbox
+        mid_msg = None
+        scan_calls = 0
+
+        def sleep_mid(seconds):
+            sleeps2.append(seconds)
+            if len(sleeps2) == 1:
+                self.store.send(sess2, "alice", "carol", "Unrelated trigger")
+
+        def racing_inbox(*args, **kwargs):
+            nonlocal mid_msg, scan_calls
+            scan_calls += 1
+            res = real_inbox(*args, **kwargs)
+            if scan_calls == 2 and mid_msg is None:
+                mid_msg = self.store.send(sess2, "alice", "bob", "Arrived mid-scan")
+            return res
+
+        with (
+            patch("notedrop.store.time.sleep", side_effect=sleep_mid),
+            patch.object(self.store, "inbox", side_effect=racing_inbox),
+        ):
+            snap2, timed_out2 = self.store.wait(
+                sess2, "bob", timeout=0.0, interval=30.0, settle=0.0
+            )
+        self.assertFalse(timed_out2)
+        self.assertIsNotNone(mid_msg)
+        self.assertEqual([m["id"] for m in snap2.messages], [mid_msg["id"]])
+        self.assertEqual(sleeps2, [30.0])
+
+        # 3. Churn on a pre-existing broken file does not block settling a brand-new broken file.
+        sess3 = self.store.new("wait-preexisting-churn", "test")
+        msgs3 = self.store.session_path(sess3) / "messages"
+        pre_bad = msgs3 / "preexisting.json"
+        pre_bad.write_text("{", encoding="utf-8")
+        sleeps3: list[float] = []
+
+        def sleep_pre_churn(seconds):
+            sleeps3.append(seconds)
+            if len(sleeps3) == 1:
+                (msgs3 / "new-bad.json").write_text("{", encoding="utf-8")
+            else:
+                # Keep mutating pre-existing broken file while new-bad.json stays unchanged.
+                pre_bad.write_text("{" * (len(sleeps3) + 1), encoding="utf-8")
+
+        with patch("notedrop.store.time.sleep", side_effect=sleep_pre_churn):
+            snap3, timed_out3 = self.store.wait(
+                sess3, "bob", timeout=0.0, interval=30.0, settle=0.05
+            )
+        self.assertFalse(timed_out3)
+        self.assertEqual(snap3.messages, [])
+        self.assertTrue(any("new-bad.json" in w for w in snap3.warnings))
+        self.assertEqual(sleeps3, [30.0, 0.05])
+
+    def test_precheck_artifacts_transient_missing_first_still_checks_second(self):
+        att1 = self.root / "transient-first.txt"
+        att2 = self.root / "conflicting-second.txt"
+        att1.write_bytes(b"first-transient-bytes")
+        att2.write_bytes(b"second-real-bytes")
+        name1 = f"{hashlib.sha256(b'first-transient-bytes').hexdigest()[:16]}-transient-first.txt"
+        name2 = f"{hashlib.sha256(b'second-real-bytes').hexdigest()[:16]}-conflicting-second.txt"
+        art_dir = self.path / "artifacts"
+        art_dir.mkdir(exist_ok=True)
+        (art_dir / name1).write_bytes(b"first-transient-bytes")
+        (art_dir / name2).write_bytes(b"corrupted-second-bytes")
+
+        real_read_bytes = fs.read_bytes
+
+        def vanishing_first(fd, name, limit):
+            if name == name1:
+                raise FileNotFoundError(name)
+            return real_read_bytes(fd, name, limit)
+
+        with (
+            patch("notedrop.store.read_bytes", side_effect=vanishing_first),
+            self.assertRaisesRegex(Error, f"Conflicting artifact already exists: {name2}"),
+        ):
+            self.send("Precheck both", attachments=[att1, att2])
 
 
 class RepositoryTest(unittest.TestCase):

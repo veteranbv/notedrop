@@ -87,8 +87,10 @@ deep parse failures, and non-regular files are diagnosed. Hidden files and
 names not ending in `.json` are ignored.
 
 Readers inspect all other `.json` files, including provider-renamed copies.
-Identical validated records with one ID appear once. If records disagree
-under the same ID, that ID is excluded and a diagnostic is emitted. Invalid
+Identical validated records with one ID (including retries that match on every
+field except `ts`) appear once, deduplicated deterministically by keeping the
+earliest `ts`. If records disagree on schema version or any field other than
+`ts` under the same ID, that ID is excluded and a diagnostic is emitted. Invalid
 files remain untouched and are retried on the next invocation. A snapshot
 with skipped records returns exit code 3 while retaining valid output.
 
@@ -124,9 +126,10 @@ name, a NUL byte, the sender, a NUL byte, and the key. It checks validated
 records by ID across the messages directory (including provider-renamed
 copies) before publishing. If that message already exists with identical
 content fields (`from`, `to`, `thread`, `in_reply_to`, `kind`, `subject`,
-`refs`, `body`), the CLI returns the existing record idempotently. If the key
-was reused for different content or refers to a conflicted ID, the CLI fails
-with exit code `2`.
+`refs`, `body`), the CLI returns the existing record idempotently; if two
+identical retries publish copies differing only in `ts`, readers deduplicate
+them deterministically by earliest `ts`. If the key was reused for different
+content or refers to a conflicted ID, the CLI fails with exit code `2`.
 
 Directory descriptors and `O_NOFOLLOW` prevent following symlinks beneath
 configured data and state roots. Regular-file checks and nonblocking opens

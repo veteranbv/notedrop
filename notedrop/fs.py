@@ -1,10 +1,13 @@
 """Small POSIX file operations shared by the mailbox and local receipts."""
 
+import contextlib
 import errno
+import fcntl
 import json
 import os
 import secrets
 import stat
+import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -19,27 +22,183 @@ def component(name: str) -> str:
     return name
 
 
+def _stat_id(path: Path) -> tuple[int, int] | None:
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return (info.st_dev, info.st_ino)
+
+
+def _existing_ancestor_ids(path: Path) -> set[tuple[int, int]]:
+    ids: set[tuple[int, int]] = set()
+    for cand in (path, *path.parents):
+        sid = _stat_id(cand)
+        if sid is not None:
+            ids.add(sid)
+    return ids
+
+
+def _deepest_existing(path: Path) -> tuple[Path, tuple[str, ...]]:
+    missing: list[str] = []
+    cur = path
+    while True:
+        if _stat_id(cur) is not None:
+            return cur, tuple(reversed(missing))
+        parent = cur.parent
+        if parent == cur:
+            return cur, tuple(reversed(missing))
+        missing.append(cur.name)
+        cur = parent
+
+
+def _is_case_insensitive_dir(path: Path) -> bool:
+    base_id = _stat_id(path)
+    if base_id is None:
+        return False
+    for cand in (path, *path.parents):
+        cand_id = _stat_id(cand)
+        if cand_id is None or cand_id[0] != base_id[0]:
+            break
+        swapped = cand.name.swapcase()
+        if swapped != cand.name:
+            return _stat_id(cand.parent / swapped) == cand_id
+    return False
+
+
+def canonical_path(path: Path | str) -> Path:
+    """Resolve symlinks and canonicalize on-disk casing/normalization when supported."""
+    resolved = Path(path).expanduser().resolve()
+    missing: list[str] = []
+    cur = resolved
+    while True:
+        try:
+            os.lstat(cur)
+            break
+        except OSError:
+            parent = cur.parent
+            if parent == cur:
+                return resolved
+            missing.append(cur.name)
+            cur = parent
+    canon = cur
+    getpath = getattr(fcntl, "F_GETPATH", None)
+    if getpath is not None:
+        try:
+            fd = os.open(cur, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            pass
+        else:
+            try:
+                raw = fcntl.fcntl(fd, getpath, b"\x00" * 1024).split(b"\x00", 1)[0]
+                if raw:
+                    canon = Path(os.fsdecode(raw))
+            except (OSError, ValueError):
+                pass
+            finally:
+                os.close(fd)
+    for part in reversed(missing):
+        if getpath is not None:
+            part = unicodedata.normalize("NFC", part)
+        canon = canon / part
+    return canon
+
+
+def paths_overlap(path_a: Path | str, path_b: Path | str) -> bool:
+    """Return True if path_a and path_b are equal or either contains the other."""
+    a = canonical_path(path_a)
+    b = canonical_path(path_b)
+    if a.is_relative_to(b) or b.is_relative_to(a):
+        return True
+    id_a = _stat_id(a)
+    if id_a is not None and id_a in _existing_ancestor_ids(b):
+        return True
+    id_b = _stat_id(b)
+    if id_b is not None and id_b in _existing_ancestor_ids(a):
+        return True
+    anc_a, tail_a = _deepest_existing(a)
+    anc_b, tail_b = _deepest_existing(b)
+    anc_a_id = _stat_id(anc_a)
+    if anc_a_id is not None and anc_a_id == _stat_id(anc_b) and _is_case_insensitive_dir(anc_a):
+        fa = tuple(unicodedata.normalize("NFC", part).casefold() for part in tail_a)
+        fb = tuple(unicodedata.normalize("NFC", part).casefold() for part in tail_b)
+        if fa[: len(fb)] == fb or fb[: len(fa)] == fa:
+            return True
+    return False
+
+
+def _mkdir_parents_0700(root: Path) -> None:
+    """Create missing ancestor directories of root with explicit 0o700 mode and dir fsync."""
+    missing: list[Path] = []
+    cur = root
+    while True:
+        try:
+            os.lstat(cur)
+            break
+        except FileNotFoundError:
+            missing.append(cur)
+            parent = cur.parent
+            if parent == cur:
+                break
+            cur = parent
+    if not missing:
+        return
+    parent_fd = os.open(cur, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for target in reversed(missing):
+            name = component(target.name)
+            created = False
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(name, mode=0o700, dir_fd=parent_fd)
+                created = True
+            if created:
+                os.fsync(parent_fd)
+            child = os.open(
+                name,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=parent_fd,
+            )
+            os.close(parent_fd)
+            parent_fd = child
+    finally:
+        os.close(parent_fd)
+
+
 @contextmanager
 def directory(root: Path, *parts: str, create: bool = False):
     """Walk beneath an explicitly configured root without following symlinks."""
     if create:
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _mkdir_parents_0700(root)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open(root, flags)
     try:
         for part in parts:
             component(part)
             if create:
-                try:
+                created = False
+                with contextlib.suppress(FileExistsError):
                     os.mkdir(part, mode=0o700, dir_fd=fd)
-                except FileExistsError:
-                    pass
+                    created = True
+                if created:
+                    os.fsync(fd)
             child = os.open(part, flags, dir_fd=fd)
             os.close(fd)
             fd = child
         yield fd
     finally:
         os.close(fd)
+
+
+def touch_exclusive(fd: int, name: str) -> None:
+    """Exclusively create an empty 0o600 regular file without following symlinks."""
+    component(name)
+    handle = os.open(
+        name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        0o600,
+        dir_fd=fd,
+    )
+    os.close(handle)
 
 
 def _read_checked(handle: int, label: str, limit: int) -> bytes:
@@ -56,12 +215,14 @@ def _read_checked(handle: int, label: str, limit: int) -> bytes:
 
 
 def read_regular_file(path: Path, limit: int) -> bytes:
-    """Read up to `limit` bytes from a regular file without blocking on a FIFO."""
+    """Read up to `limit` bytes from a regular file without blocking or following symlinks."""
     try:
-        handle = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        handle = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         raise Error(f"Not a readable regular file: {path}") from None
     except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise Error(f"Refusing to follow symlink (not a regular file): {path}") from None
         if exc.errno == errno.ENXIO:
             raise Error(f"Not a regular file: {path}") from None
         raise Error(f"Could not read {path}: {exc}") from exc
@@ -103,7 +264,9 @@ def json_bytes(value) -> bytes:
     )
 
 
-def dir_fingerprint(fd: int, suffix: str = ".json") -> frozenset[tuple[str, int, int, int]]:
+def dir_fingerprint(
+    fd: int, suffix: str = ".json"
+) -> frozenset[tuple[str, int, int, int, int, int]]:
     """Return a cheap, non-following snapshot of regular/visible entries in fd."""
     entries = []
     for name in os.listdir(fd):
@@ -113,66 +276,169 @@ def dir_fingerprint(fd: int, suffix: str = ".json") -> frozenset[tuple[str, int,
             info = os.stat(name, dir_fd=fd, follow_symlinks=False)
         except FileNotFoundError:
             continue
-        entries.append((name, info.st_ino, info.st_size, info.st_mtime_ns))
+        entries.append(
+            (name, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        )
     return frozenset(entries)
 
 
 def write_output_file(path: Path, data: bytes, *, force: bool = False) -> None:
-    """Write bytes to path without following symlinks; refuse overwrite unless force=True."""
-    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
-    if not force:
-        flags |= os.O_EXCL
+    """Atomically write bytes to path without following symlinks; refuse overwrite unless force."""
+    target = Path(path)
+    leaf = target.name
+    if not leaf or leaf in {".", ".."} or "/" in leaf or "\x00" in leaf:
+        raise Error(f"Output destination is not a regular file: {target}")
     try:
-        handle = os.open(path, flags, 0o600)
-    except FileExistsError:
-        raise Error(f"Output file already exists (pass --force to overwrite): {path}") from None
+        parent_fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
     except OSError as exc:
         if exc.errno == errno.ENXIO:
-            raise Error(f"Output destination is not a regular file: {path}") from None
+            raise Error(f"Output destination is not a regular file: {target}") from None
         raise
-    with os.fdopen(handle, "wb") as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode):
-            raise Error(f"Output destination is not a regular file: {path}")
-        if force:
-            os.ftruncate(stream.fileno(), 0)
-        stream.write(data)
-        stream.flush()
+    try:
+        try:
+            info = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(info.st_mode):
+                raise Error(f"Output destination is not a regular file: {target}")
+            if not force:
+                raise Error(f"Output file already exists (pass --force to overwrite): {target}")
+
+        temp = f".{secrets.token_hex(16)}.tmp"
+        raw_fd = None
+        temp_created = False
+        primary_error: BaseException | None = None
+        try:
+            raw_fd = os.open(
+                temp,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=parent_fd,
+            )
+            temp_created = True
+            stream = os.fdopen(raw_fd, "wb")
+            raw_fd = None
+            with stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+
+            if force:
+                try:
+                    info = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    if not stat.S_ISREG(info.st_mode):
+                        raise Error(f"Output destination is not a regular file: {target}")
+                os.replace(temp, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                temp_created = False
+                os.fsync(parent_fd)
+            else:
+                try:
+                    os.link(
+                        temp,
+                        leaf,
+                        src_dir_fd=parent_fd,
+                        dst_dir_fd=parent_fd,
+                        follow_symlinks=False,
+                    )
+                except FileExistsError:
+                    try:
+                        info = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        raise Error(
+                            f"Output file already exists (pass --force to overwrite): {target}"
+                        ) from None
+                    if not stat.S_ISREG(info.st_mode):
+                        raise Error(f"Output destination is not a regular file: {target}") from None
+                    raise Error(
+                        f"Output file already exists (pass --force to overwrite): {target}"
+                    ) from None
+                os.fsync(parent_fd)
+        except BaseException as exc:
+            primary_error = exc
+            raise
+        finally:
+            if raw_fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(raw_fd)
+            if temp_created:
+                try:
+                    os.unlink(temp, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    if primary_error is None:
+                        raise Error(f"Temporary file cleanup failed for {target}: {exc}") from exc
+    finally:
+        os.close(parent_fd)
 
 
 def publish(fd: int, name: str, content: bytes) -> None:
     """Flush a private file, then atomically add its final name without replacing."""
     component(name)
     temp = f".{secrets.token_hex(16)}.tmp"
-    handle = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+    raw_fd = None
+    temp_created = False
     published = False
+    link_attempted = False
+    primary_error: BaseException | None = None
     try:
-        with os.fdopen(handle, "wb") as stream:
+        raw_fd = os.open(
+            temp,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=fd,
+        )
+        temp_created = True
+        stream = os.fdopen(raw_fd, "wb")
+        raw_fd = None
+        with stream:
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
+        link_attempted = True
         os.link(temp, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
         published = True
         os.fsync(fd)
-    except FileExistsError:
-        raise
+    except FileExistsError as exc:
+        if link_attempted:
+            primary_error = exc
+            raise
+        err = Error(f"Could not safely publish {name!r}; temporary file creation failed: {exc}")
+        primary_error = err
+        raise err from exc
     except OSError as exc:
         if published:
-            raise Error(
+            err = Error(
                 f"Published {name!r}, but durability confirmation failed; "
                 f"inspect it before retrying: {exc}"
-            ) from exc
-        raise Error(
-            f"Could not safely publish {name!r}; this filesystem must "
-            f"support hard links and fsync: {exc}"
-        ) from exc
+            )
+        else:
+            err = Error(
+                f"Could not safely publish {name!r}; this filesystem must "
+                f"support hard links and fsync: {exc}"
+            )
+        primary_error = err
+        raise err from exc
+    except BaseException as exc:
+        primary_error = exc
+        raise
     finally:
-        try:
-            os.unlink(temp, dir_fd=fd)
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            raise Error(
-                f"Temporary file cleanup failed for {name!r}; "
-                f"published={published}. Inspect before retrying: {exc}"
-            ) from exc
+        if raw_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(raw_fd)
+        if temp_created:
+            try:
+                os.unlink(temp, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                if primary_error is None:
+                    raise Error(
+                        f"Temporary file cleanup failed for {name!r}; "
+                        f"published={published}, link_attempted={link_attempted}. "
+                        f"Inspect before retrying: {exc}"
+                    ) from exc
