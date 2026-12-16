@@ -292,8 +292,10 @@ def validate_message(message, session):
     return message
 
 
-def _sanitize_artifact_basename(name: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", name.strip()).lstrip("._-").lower()
+def _sanitize_artifact_basename(name: str, *, lowercase: bool = True) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", name.strip()).lstrip("._-")
+    if lowercase:
+        cleaned = cleaned.lower()
     if not cleaned:
         cleaned = "artifact"
     return cleaned[:64]
@@ -320,6 +322,13 @@ def _prepare_artifact(source_path) -> tuple[str, str, bytes]:
     artifact_name = f"{digest[:16]}-{safe_name}"
     checked(artifact_name, ARTIFACT_NAME, "artifact name")
     return artifact_name, digest, data
+
+
+def _legacy_artifact_name(source_path, digest: str) -> str:
+    safe_name = _sanitize_artifact_basename(Path(source_path).name, lowercase=False)
+    artifact_name = f"{digest[:16]}-{safe_name}"
+    checked(artifact_name, ARTIFACT_NAME, "artifact name")
+    return artifact_name
 
 
 def _brief_item(message: dict) -> dict:
@@ -751,6 +760,10 @@ class Store:
         _current_timestamp_ms()
 
         prepared_attachments = [_prepare_artifact(path) for path in attachment_paths]
+        legacy_attachment_refs = [
+            f"artifact:{_legacy_artifact_name(path, digest)}"
+            for path, (_, digest, _) in zip(attachment_paths, prepared_attachments, strict=True)
+        ]
         prepared_attachments = self._precheck_artifacts(session, prepared_attachments)
         seen_artifacts: dict[str, str] = {}
         unique_attachments: list[tuple[str, str, bytes]] = []
@@ -769,6 +782,12 @@ class Store:
             )
         )
         combined_refs = refs_list(deduped_refs)
+        legacy_deduped_refs = list(dict.fromkeys(list(validated_refs) + legacy_attachment_refs))
+        allowed_refs = (
+            (combined_refs, legacy_deduped_refs)
+            if legacy_deduped_refs != combined_refs and len(legacy_deduped_refs) <= REF_LIMIT_COUNT
+            else (combined_refs,)
+        )
 
         def _same_keyed_payload(existing, candidate):
             return (
@@ -778,7 +797,7 @@ class Store:
                 and existing["in_reply_to"] == candidate["in_reply_to"]
                 and message_kind(existing) == candidate["kind"]
                 and message_subject(existing) == candidate["subject"]
-                and message_refs(existing) == candidate["refs"]
+                and message_refs(existing) in allowed_refs
                 and existing["body"] == candidate["body"]
             )
 
@@ -1119,11 +1138,12 @@ class Store:
             return Snapshot(messages=[], warnings=final.warnings), True
 
         consecutive_empty = 0
+        needs_rescan = False
         while True:
             if deadline is not None and time.monotonic() >= deadline:
                 return _final_timeout_check()
             current = self.messages_fingerprint(session)
-            if current == fingerprint:
+            if not needs_rescan and current == fingerprint:
                 consecutive_empty = 0
                 if not _sleep_poll():
                     return _final_timeout_check()

@@ -27,6 +27,7 @@ from notedrop.store import (
     REF_LIMIT_COUNT,
     REGEX_PATTERN_LIMIT,
     Error,
+    Snapshot,
     Store,
     deterministic_key_id,
 )
@@ -1970,6 +1971,149 @@ class MailboxTest(unittest.TestCase):
             self.assertRaisesRegex(Error, f"Conflicting artifact already exists: {name2}"),
         ):
             self.send("Precheck both", attachments=[att1, att2])
+
+    def test_keyed_retry_preserves_legacy_mixed_case_attachment_refs(self):
+        data = b"legacy-mixed-case-report-bytes\n"
+        digest_prefix = hashlib.sha256(data).hexdigest()[:16]
+        report = self.root / "Report.txt"
+        report.write_bytes(data)
+
+        # Simulate a pre-existing keyed message created before basename lowercasing.
+        keyed_id = deterministic_key_id(self.session, "alice", "legacy-mixed-key")
+        legacy_ref = f"artifact:{digest_prefix}-Report.txt"
+        legacy_msg = {
+            "v": 2,
+            "id": keyed_id,
+            "session": self.session,
+            "ts": 1700000000000,
+            "from": "alice",
+            "to": ["bob"],
+            "thread": keyed_id,
+            "in_reply_to": None,
+            "kind": "note",
+            "subject": None,
+            "refs": ["src/app.py@v1", legacy_ref],
+            "body": "Retry with legacy mixed-case attachment",
+        }
+        self.write_record(legacy_msg)
+
+        # Even without artifacts/ matching on disk (as on case-sensitive Linux), retry is idempotent
+        # and creates zero new artifact files.
+        retried = self.send(
+            "Retry with legacy mixed-case attachment",
+            refs=["src/app.py@v1"],
+            attachments=[report],
+            key="legacy-mixed-key",
+        )
+        self.assertEqual(retried, legacy_msg)
+        self.assertFalse((self.path / "artifacts").exists())
+
+        # FileExistsError fallback path also accepts the legacy mixed-case ref idempotently.
+        race_id = deterministic_key_id(self.session, "alice", "legacy-race-key")
+        race_msg = dict(legacy_msg, id=race_id, thread=race_id)
+        real_publish = fs.publish
+
+        def racing_legacy_publish(fd, name, content):
+            if name == f"{race_id}.json":
+                self.write_record(race_msg)
+                raise FileExistsError(name)
+            return real_publish(fd, name, content)
+
+        with patch("notedrop.store.publish", side_effect=racing_legacy_publish):
+            raced = self.send(
+                "Retry with legacy mixed-case attachment",
+                refs=["src/app.py@v1"],
+                attachments=[report],
+                key="legacy-race-key",
+            )
+        self.assertEqual(raced, race_msg)
+
+        # A genuinely different basename with the same bytes still fails as a key conflict.
+        other_name = self.root / "Other.txt"
+        other_name.write_bytes(data)
+        with self.assertRaisesRegex(Error, "Idempotency key"):
+            self.send(
+                "Retry with legacy mixed-case attachment",
+                refs=["src/app.py@v1"],
+                attachments=[other_name],
+                key="legacy-mixed-key",
+            )
+
+        # Modified bytes with the same basename still fail as a key conflict.
+        modified = self.root / "mod" / "Report.txt"
+        modified.parent.mkdir()
+        modified.write_bytes(b"different-report-bytes\n")
+        with self.assertRaisesRegex(Error, "Idempotency key"):
+            self.send(
+                "Retry with legacy mixed-case attachment",
+                refs=["src/app.py@v1"],
+                attachments=[modified],
+                key="legacy-mixed-key",
+            )
+
+        # Fresh keyed sends still publish lowercase artifact names.
+        fresh = self.send("Brand new mixed-case send", attachments=[report], key="fresh-mixed-key")
+        self.assertEqual(fresh["refs"], [f"artifact:{digest_prefix}-report.txt"])
+
+    def test_wait_forces_pending_rescan_after_exhausting_warning_retries(self):
+        # 1. Successive partial JSON rewrites across 3 settle attempts followed by a steady
+        # unreadable file must rescan immediately and wake with exit 3 (no hang or interval sleep).
+        sess1 = self.store.new("wait-exhaust-fp", "test")
+        msgs1 = self.store.session_path(sess1) / "messages"
+        sleeps1: list[float] = []
+
+        def sleep_partial_rewrites(seconds):
+            sleeps1.append(seconds)
+            step = len(sleeps1)
+            if step <= 4:
+                (msgs1 / "partial.json").write_text("{" * step, encoding="utf-8")
+
+        with patch("notedrop.store.time.sleep", side_effect=sleep_partial_rewrites):
+            snap1, timed_out1 = self.store.wait(
+                sess1, "bob", timeout=0.0, interval=30.0, settle=0.02
+            )
+        self.assertFalse(timed_out1)
+        self.assertEqual(snap1.messages, [])
+        self.assertTrue(any("partial.json" in w for w in snap1.warnings))
+        self.assertEqual(sleeps1, [30.0, 0.02, 0.02, 0.02, 0.02])
+
+        # 2. Rotating diagnostics with unchanged fingerprint across all 3 attempts (needs_rescan
+        # at attempt == 2 with fingerprint == after_settle) followed by a steady warning must bypass
+        # the unchanged-fingerprint sleep, rescan immediately, and wake with exit 3.
+        sess2 = self.store.new("wait-exhaust-diag", "test")
+        msgs2 = self.store.session_path(sess2) / "messages"
+        sleeps2: list[float] = []
+        inbox_calls = 0
+
+        def sleep_rotating(seconds):
+            sleeps2.append(seconds)
+            if len(sleeps2) == 1:
+                # Trigger initial fingerprint change once, then leave directory unchanged.
+                (msgs2 / "steady.json").write_text("{", encoding="utf-8")
+            elif len(sleeps2) > 6:
+                raise AssertionError(f"wait hung instead of rescanning: sleeps={sleeps2}")
+
+        def rotating_inbox(*args, **kwargs):
+            nonlocal inbox_calls
+            inbox_calls += 1
+            if inbox_calls == 1:
+                return Snapshot(messages=[], warnings=[])
+            # Rotate warning strings across the 3 attempts (calls 2..7), then hold steady at w4.
+            seq = ["w1", "w2", "w2", "w3", "w3", "w4", "w4", "w4"]
+            label = seq[min(inbox_calls - 2, len(seq) - 1)]
+            return Snapshot(messages=[], warnings=[label])
+
+        with (
+            patch("notedrop.store.time.sleep", side_effect=sleep_rotating),
+            patch.object(self.store, "inbox", side_effect=rotating_inbox),
+        ):
+            snap2, timed_out2 = self.store.wait(
+                sess2, "bob", timeout=0.0, interval=30.0, settle=0.02
+            )
+        self.assertFalse(timed_out2)
+        self.assertEqual(snap2.messages, [])
+        self.assertEqual(snap2.warnings, ["w4"])
+        self.assertEqual(sleeps2, [30.0, 0.02, 0.02, 0.02, 0.02])
 
 
 class RepositoryTest(unittest.TestCase):
