@@ -652,7 +652,7 @@ class CLITest(unittest.TestCase):
                 self.assertLess(time.monotonic(), deadline, "wait did not become ready")
                 time.sleep(0.01)
             (messages_dir / "late-future.json").write_text(
-                json.dumps({"v": 3, "id": "b" * 32}), encoding="utf-8"
+                json.dumps({"v": 4, "id": "b" * 32}), encoding="utf-8"
             )
             stdout, stderr = proc.communicate(timeout=5)
         finally:
@@ -1814,6 +1814,373 @@ class CLITest(unittest.TestCase):
         self.assertEqual(res.returncode, 2)
         self.assertEqual(res.stdout, "")
         self.assertIn("Python 3.11+", res.stderr)
+
+    def test_v3_meta_cli_send_reply_filter_render_export_brief_search_and_ack(self):
+        version_out = self.run_cli("--version").stdout.strip()
+        self.assertEqual(version_out, "notedrop 0.4.0")
+
+        # Send with repeatable --meta (including '=' in value and ANSI escape).
+        sent = json.loads(
+            self.run_cli(
+                "--as",
+                "alice",
+                "send",
+                "bob",
+                "Review request",
+                "--kind",
+                "handoff",
+                "--subject",
+                "Meta test",
+                "--meta",
+                "phase=review",
+                "--meta",
+                "expr=a=b",
+                "--meta",
+                "raw=ok\x1b[31mred",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(sent["v"], 3)
+        self.assertEqual(sent["meta"], {"expr": "a=b", "phase": "review", "raw": "ok\x1b[31mred"})
+
+        # Duplicate meta key and missing '=' fail with exit 2.
+        dup = self.run_cli(
+            "--as", "alice", "send", "bob", "Dup", "--meta", "k=1", "--meta", "k=2", code=2
+        )
+        self.assertIn("Duplicate meta key", dup.stderr)
+        missing_eq = self.run_cli(
+            "--as", "alice", "send", "bob", "Bad", "--meta", "noequals", code=2
+        )
+        self.assertIn("KEY=VALUE", missing_eq.stderr)
+
+        # Reply with --meta and a second unrelated message without matching meta.
+        replied = json.loads(
+            self.run_cli(
+                "--as",
+                "bob",
+                "reply",
+                sent["id"],
+                "Looks good",
+                "--kind",
+                "decision",
+                "--meta",
+                "phase=done",
+                "--meta",
+                "code=`fence`",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(replied["v"], 3)
+        self.assertEqual(replied["meta"], {"code": "`fence`", "phase": "done"})
+        other = json.loads(
+            self.run_cli(
+                "--as", "alice", "send", "bob", "Plain note", "--meta", "phase=draft", "--json"
+            ).stdout
+        )
+
+        # show and inbox render meta: with inline control escaping.
+        shown = self.run_cli("show", sent["id"]).stdout
+        self.assertIn("meta: expr=a=b, phase=review, raw=ok\\x1b[31mred", shown)
+        self.assertNotIn("\x1b[31m", shown)
+
+        # inbox --summary --json includes meta.
+        summary_rows = json.loads(
+            self.run_cli(
+                "--as", "bob", "inbox", "--meta", "phase=review", "--summary", "--json"
+            ).stdout
+        )
+        self.assertEqual([r["id"] for r in summary_rows], [sent["id"]])
+        self.assertEqual(summary_rows[0]["meta"], sent["meta"])
+
+        # AND semantics across inbox, tail, export, search, wait.
+        self.assertEqual(
+            json.loads(
+                self.run_cli(
+                    "--as",
+                    "bob",
+                    "inbox",
+                    "--meta",
+                    "phase=review",
+                    "--meta",
+                    "expr=a=b",
+                    "--json",
+                ).stdout
+            ),
+            [sent],
+        )
+        self.assertEqual(
+            json.loads(
+                self.run_cli(
+                    "--as",
+                    "bob",
+                    "inbox",
+                    "--meta",
+                    "phase=review",
+                    "--meta",
+                    "expr=wrong",
+                    "--json",
+                ).stdout
+            ),
+            [],
+        )
+        tail_lines = self.run_cli("tail", "--meta", "phase=done", "--json").stdout.splitlines()
+        self.assertEqual([json.loads(line)["id"] for line in tail_lines], [replied["id"]])
+
+        # export --format markdown renders - Meta: with dynamic code spans and filters with --meta.
+        md = self.run_cli("export", "--meta", "phase=done", "--format", "markdown").stdout
+        self.assertIn("- Meta: `` code=`fence` ``, `phase=done`", md)
+        self.assertNotIn(f"## {sent['id']}", md)
+        self.assertNotIn(other["id"], md)
+
+        # search matches meta key=value and filters by --meta.
+        found = json.loads(
+            self.run_cli("search", "expr=a=b", "--meta", "phase=review", "--json").stdout
+        )
+        self.assertEqual([m["id"] for m in found], [sent["id"]])
+
+        # wait --meta matches immediately on unread matching message.
+        waited = json.loads(
+            self.run_cli(
+                "--as",
+                "bob",
+                "wait",
+                "--meta",
+                "phase=review",
+                "--timeout",
+                "1",
+                "--settle",
+                "0",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual([m["id"] for m in waited], [sent["id"]])
+
+        # ack --meta requires --all; ack --all --meta acks only matching unread messages.
+        bad_ack = self.run_cli("--as", "bob", "ack", sent["id"], "--meta", "phase=review", code=2)
+        self.assertIn("require --all", bad_ack.stderr)
+        acked = json.loads(
+            self.run_cli("--as", "bob", "ack", "--all", "--meta", "phase=review", "--json").stdout
+        )
+        self.assertEqual(acked, [sent["id"]])
+        remaining = json.loads(self.run_cli("--as", "bob", "inbox", "--json").stdout)
+        self.assertEqual([m["id"] for m in remaining], [other["id"]])
+
+        # brief renders meta in Markdown and JSON, and strictly enforces --max-bytes 512 with
+        # large stealth-char meta values.
+        brief_md = self.run_cli("--as", "bob", "brief").stdout
+        self.assertIn("meta: `` code=`fence` ``, `phase=done`", brief_md)
+        stealth_sess = self.run_cli("new", "brief-meta-budget", "Budget test").stdout.strip()
+        meta_flags = []
+        zwsp = "\u200b" * 30
+        for i in range(16):
+            meta_flags.extend(["--meta", f"k{i:02d}={zwsp}value{i}"])
+        self.run_cli(
+            "--session",
+            stealth_sess,
+            "--as",
+            "alice",
+            "send",
+            "bob",
+            "Body with stealth meta",
+            "--kind",
+            "question",
+            *meta_flags,
+        )
+        tight_json = self.run_cli(
+            "--session", stealth_sess, "--as", "bob", "brief", "--max-bytes", "512", "--json"
+        ).stdout
+        self.assertLessEqual(len(tight_json.encode("utf-8")), 512)
+        self.assertTrue(json.loads(tight_json)["truncated"])
+        tight_md = self.run_cli(
+            "--session", stealth_sess, "--as", "bob", "brief", "--max-bytes", "512"
+        ).stdout
+        self.assertLessEqual(len(tight_md.encode("utf-8")), 512)
+
+    def test_wait_expect_cli_quorum_timeout_and_partial_output(self):
+        # Reject --expect + --from, 'all', and empty.
+        combined = self.run_cli(
+            "--as",
+            "coord",
+            "wait",
+            "--expect",
+            "alice",
+            "--from",
+            "bob",
+            "--timeout",
+            "0.1",
+            code=2,
+        )
+        self.assertIn("Cannot combine --expect with --from", combined.stderr)
+        self.run_cli("--as", "coord", "wait", "--expect", "all", "--timeout", "0.1", code=2)
+        self.run_cli("--as", "coord", "wait", "--expect", "", "--timeout", "0.1", code=2)
+
+        # Timeout with zero responses -> exit 4, stdout [], stderr lists all missing peers.
+        none_res = self.run_cli(
+            "--as",
+            "coord",
+            "wait",
+            "--expect",
+            "alice,bob",
+            "--timeout",
+            "0.08",
+            "--interval",
+            "0.05",
+            "--settle",
+            "0",
+            "--json",
+            code=4,
+        )
+        self.assertEqual(json.loads(none_res.stdout), [])
+        self.assertIn("notedrop: timed out waiting for: alice, bob", none_res.stderr)
+        self.assertNotIn("received from", none_res.stderr)
+
+        # Partial response: alice and unrelated carol send; timeout exits 4 with alice's message.
+        m_alice = json.loads(
+            self.run_cli("--as", "alice", "send", "coord", "Alice report", "--json").stdout
+        )
+        self.run_cli("--as", "carol", "send", "coord", "Carol noise")
+
+        partial_json = self.run_cli(
+            "--as",
+            "coord",
+            "wait",
+            "--expect",
+            "alice",
+            "--expect",
+            "bob",
+            "--timeout",
+            "0.08",
+            "--interval",
+            "0.05",
+            "--settle",
+            "0",
+            "--json",
+            code=4,
+        )
+        self.assertEqual(json.loads(partial_json.stdout), [m_alice])
+        self.assertIn(
+            "notedrop: timed out waiting for: bob (received from: alice)", partial_json.stderr
+        )
+
+        # Partial timeout also works in --summary and default text modes.
+        partial_sum = self.run_cli(
+            "--as",
+            "coord",
+            "wait",
+            "--expect",
+            "alice,bob",
+            "--timeout",
+            "0.08",
+            "--interval",
+            "0.05",
+            "--settle",
+            "0",
+            "--summary",
+            code=4,
+        )
+        self.assertIn(m_alice["id"], partial_sum.stdout)
+        self.assertIn("Alice report", partial_sum.stdout)
+        partial_text = self.run_cli(
+            "--as",
+            "coord",
+            "wait",
+            "--expect",
+            "alice,bob",
+            "--timeout",
+            "0.08",
+            "--interval",
+            "0.05",
+            "--settle",
+            "0",
+            code=4,
+        )
+        self.assertIn("Alice report", partial_text.stdout)
+
+        # Once bob also sends, wait --expect exits 0 with both messages and zero acks.
+        m_bob = json.loads(
+            self.run_cli("--as", "bob", "send", "coord", "Bob report", "--json").stdout
+        )
+        full = self.run_cli(
+            "--as",
+            "coord",
+            "wait",
+            "--expect",
+            "alice,bob",
+            "--timeout",
+            "1",
+            "--interval",
+            "0.05",
+            "--settle",
+            "0",
+            "--json",
+            code=0,
+        )
+        self.assertEqual(json.loads(full.stdout), [m_alice, m_bob])
+        self.assertEqual(full.stderr, "")
+        self.assertFalse((self.root / "state").exists())
+
+    def test_status_thread_cli_and_conflict_filenames_cli(self):
+        att = self.root / "spec.txt"
+        att.write_bytes(b"thread-spec-bytes")
+        extra = self.root / "other.txt"
+        extra.write_bytes(b"other-bytes")
+        self.run_cli("attach", str(extra))
+
+        m1 = json.loads(
+            self.run_cli(
+                "--as",
+                "alice",
+                "send",
+                "bob",
+                "Question in thread 1",
+                "--kind",
+                "question",
+                "--subject",
+                "Thread 1 Q",
+                "--ref",
+                "artifact:does-not-exist",
+                "--attach",
+                str(att),
+                "--meta",
+                "phase=triage",
+                "--json",
+            ).stdout
+        )
+        self.run_cli("--as", "carol", "send", "bob", "Separate thread 2", "--kind", "decision")
+
+        status_text = self.run_cli("--as", "bob", "status", "--thread", m1["thread"]).stdout
+        self.assertIn(f"Thread: {m1['thread']}", status_text)
+        self.assertIn("Messages: 1  Threads: 1  Artifacts: 1  Unread: 1", status_text)
+        self.assertIn("[phase=triage]", status_text)
+
+        status_json = json.loads(
+            self.run_cli("--as", "bob", "status", "--thread", m1["thread"], "--json").stdout
+        )
+        self.assertEqual(status_json["thread"], m1["thread"])
+        self.assertEqual(status_json["artifact_count"], 1)
+        self.assertEqual(status_json["open_questions"][0]["meta"], {"phase": "triage"})
+
+        # Invalid artifact entry surfaces warning and exit 3 even with status --thread.
+        artifacts_dir = self.root / "mail" / "sessions" / self.session / "artifacts"
+        (artifacts_dir / "bad-entry.txt").write_bytes(b"bad")
+        warn_status = self.run_cli("--as", "bob", "status", "--thread", m1["thread"], code=3)
+        self.assertIn("bad-entry.txt", warn_status.stderr)
+        (artifacts_dir / "bad-entry.txt").unlink()
+
+        # SEC-19: conflict diagnostics surface repr-quoted filenames in inbox and doctor.
+        messages_dir = self.root / "mail" / "sessions" / self.session / "messages"
+        conflict_copy = dict(m1, body="Conflicting copy")
+        (messages_dir / "sync-conflict.json").write_text(
+            json.dumps(conflict_copy), encoding="utf-8"
+        )
+        inbox_res = self.run_cli("--as", "bob", "inbox", "--json", code=3)
+        self.assertIn(f"'{m1['id']}.json'", inbox_res.stderr)
+        self.assertIn("'sync-conflict.json'", inbox_res.stderr)
+        doc_res = self.run_cli("doctor", "--json", code=3)
+        issues = json.loads(doc_res.stdout)["issues"]
+        self.assertTrue(
+            any(f"'{m1['id']}.json'" in i and "'sync-conflict.json'" in i for i in issues)
+        )
 
 
 if __name__ == "__main__":

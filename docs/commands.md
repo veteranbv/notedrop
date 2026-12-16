@@ -22,20 +22,20 @@ synced data folder at `~/.local/state/notedrop` (override with
 | `skill` | Print the agent skill (SKILL.md) bundled with the installed version; needs no session, alias, or data root |
 | `whoami [--json]` | Show resolved settings and their sources |
 | `join SESSION [--role TEXT] [--focus TEXT] [--listen] [--peers A,B] [--json]` | Print self-contained starter prompt(s) for `--as ALIAS` or `--peers A,B` (use `--as` or `--peers`, not both) |
-| `send TO ['body'] [--stdin] [--body-file PATH] [--thread ID] [--kind K] [--subject S] [--ref R] [--attach PATH] [--key K] [--json]` | Publish a message to one alias, comma-separated aliases, or `all` (repeatable `--ref` and `--attach`; `--key` makes retries idempotent) |
-| `inbox [--all] [--direct-only] [--kind K] [--from A] [--thread ID] [--since T] [--tail N] [--summary] [--json]` | Read addressed messages without acknowledging |
-| `wait [--timeout SEC] [--interval SEC] [--settle SEC] [--direct-only] [--kind K] [--from A] [--thread ID] [--summary] [--json]` | Block in the OS until a matching unread message arrives (0 LLM tokens while idle) |
-| `tail [-f] [-n N] [--interval SEC] [--kind K] [--from A] [--thread ID] [--summary] [--json]` | Stream session messages across all participants without acknowledging |
+| `send TO ['body'] [--stdin] [--body-file PATH] [--thread ID] [--kind K] [--subject S] [--ref R] [--attach PATH] [--meta K=V] [--key K] [--json]` | Publish a message to one alias, comma-separated aliases, or `all` (repeatable `--ref`, `--attach`, and `--meta`; `--key` makes retries idempotent) |
+| `inbox [--all] [--direct-only] [--kind K] [--from A] [--thread ID] [--meta K=V] [--since T] [--tail N] [--summary] [--json]` | Read addressed messages without acknowledging (repeatable `--meta` uses AND semantics) |
+| `wait [--timeout SEC] [--interval SEC] [--settle SEC] [--direct-only] [--kind K] [--from A] [--expect P] [--thread ID] [--meta K=V] [--summary] [--json]` | Block in the OS until a matching unread message arrives, or until every peer in `--expect` (comma-separated or repeatable; cannot combine with `--from`) delivers one (0 LLM tokens while idle) |
+| `tail [-f] [-n N] [--interval SEC] [--kind K] [--from A] [--thread ID] [--meta K=V] [--summary] [--json]` | Stream session messages across all participants without acknowledging |
 | `show ID [--json]` | Read one message from any participant without acknowledging |
-| `reply ID ['body'] [--all] [--stdin] [--body-file PATH] [--kind K] [--subject S] [--ref R] [--attach PATH] [--key K] [--json]` | Reply to an explicit inbox message (`--all` preserves group and broadcast recipients; repeatable `--ref` and `--attach`) |
-| `ack [ID...] [--all] [--direct-only] [--kind K] [--from A] [--thread ID] [--json]` | Acknowledge explicit message IDs, or matching unread messages with `--all`, locally (`--direct-only`, `--kind`, `--from`, `--thread` require `--all`) |
-| `status [--json]` | Show a compact session digest (peers, open questions, recent decisions and handoffs) |
+| `reply ID ['body'] [--all] [--stdin] [--body-file PATH] [--kind K] [--subject S] [--ref R] [--attach PATH] [--meta K=V] [--key K] [--json]` | Reply to an explicit inbox message (`--all` preserves group and broadcast recipients; repeatable `--ref`, `--attach`, and `--meta`) |
+| `ack [ID...] [--all] [--direct-only] [--kind K] [--from A] [--thread ID] [--meta K=V] [--json]` | Acknowledge explicit message IDs, or matching unread messages with `--all`, locally (`--direct-only`, `--kind`, `--from`, `--thread`, `--meta` require `--all`) |
+| `status [--thread ID] [--json]` | Show a compact session or thread-scoped digest (peers, open questions, recent decisions and handoffs) |
 | `brief [--since T] [--thread ID] [--max-bytes N] [--json]` | Build a read-only compaction and vendor-switch briefing without acknowledging (optional `--as`) |
 | `threads [--json]` | List threads ordered by latest activity |
 | `tree THREAD_ID [--json]` | Render an iterative reply tree showing who replied to whom |
-| `search QUERY [--regex] [--case-sensitive] [--kind K] [--from A] [--thread ID] [--since T] [--tail N] [--summary] [--json]` | Search subjects, bodies, and refs without acknowledging |
+| `search QUERY [--regex] [--case-sensitive] [--kind K] [--from A] [--thread ID] [--meta K=V] [--since T] [--tail N] [--summary] [--json]` | Search subjects, bodies, refs, and meta without acknowledging |
 | `doctor [--json]` | Run read-only mailbox and sync health checks |
-| `export [--thread ID] [--kind K] [--from A] [--since T] [--tail N] [--format markdown\|jsonl]` | Export a local session or filtered snapshot |
+| `export [--thread ID] [--kind K] [--from A] [--meta K=V] [--since T] [--tail N] [--format markdown\|jsonl]` | Export a local session or filtered snapshot |
 | `attach PATH [--json]` | Publish an immutable content-addressed artifact (`<= 5 MiB`) |
 | `artifacts [--json]` | List immutable artifacts in the session |
 | `fetch NAME [-o PATH] [--force]` | Read an immutable session artifact and verify its digest (`-o` refuses to overwrite without `--force`) |
@@ -47,8 +47,8 @@ options so commands parse cleanly on Python 3.11 and 3.12.
 `tree`, `search`, `status`, `brief`, `doctor`, `export`, `attach`, `artifacts`,
 and `fetch` do not require `--as`.
 `status`, `brief`, and `doctor` include your unread state when `--as` is set.
-`ack` filter flags (`--direct-only`, `--kind`, `--from`, `--thread`) require
-`--all`. An empty inbox exits `0` with no text, or `[]` with `--json`.
+`ack` filter flags (`--direct-only`, `--kind`, `--from`, `--thread`, `--meta`)
+require `--all`. An empty inbox exits `0` with no text, or `[]` with `--json`.
 
 ## Multiline messages and files
 
@@ -100,7 +100,7 @@ transcript. None of these commands acknowledge messages.
 | `0` | Success, including an empty inbox, valid message(s) delivered by `wait`, and completed `send`, `reply`, or `ack` writes (any unrelated scan warnings still go to stderr) |
 | `2` | Invalid input or operational failure |
 | `3` | Usable but incomplete read or diagnostic results (`inbox`, `show`, `export`, `status`, `brief`, `threads`, `tree`, `search`, `doctor`, `artifacts`, `ls`, non-follow `tail`), or `wait` waking solely because a newly arrived file remained unreadable after settling |
-| `4` | Quiet `wait` timeout with no matching unread messages |
+| `4` | Quiet `wait` timeout with no matching unread messages, or `--expect` quorum timeout (partial unread messages still print to stdout and missing peers print to stderr) |
 | `130` | Interrupted by `SIGINT` |
 | `143` | Terminated by `SIGTERM` |
 

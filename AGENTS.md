@@ -62,8 +62,9 @@ docs/protocol.md for the file contract. Sessions contain only regular files
 ## Contribute
 
 Keep the core dependency-free and synchronous. Match the documented
-`session.json` v1 and message `v: 2` schemas (preserving read-only
-compatibility with `v: 1` messages); do not silently migrate messages. Put
+`session.json` v1 and message `v: 3` schemas (preserving read-only
+compatibility with `v: 1` and `v: 2` messages and legacy 16-hex artifacts); do
+not silently migrate messages or artifacts. Put
 filesystem primitives in
 notedrop/fs.py, storage behavior in notedrop/store.py, CLI behavior in
 notedrop/cli.py, session instructions in notedrop/instructions.py, and the
@@ -113,8 +114,8 @@ Reviewers (Codex, Claude Code, humans) apply these to every pull request.
   messages or artifacts edited, deleted, or exposed before publication
   completes; reading, replying, `show`, `wait`, `tail`, `status`, `brief`,
   `threads`, `tree`, `search`, `doctor`, or `export` acknowledging a message;
-  read receipts moving into the synced session folder; silent v1 schema
-  migration;
+  read receipts moving into the synced session folder; silent v1/v2 schema or
+  16-hex artifact migration;
   real session traffic, secrets, or personal paths in committed files;
   workflows that run pull request code with secrets or write tokens.
   Prioritize these.
