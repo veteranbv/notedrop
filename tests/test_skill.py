@@ -24,7 +24,7 @@ class SkillCommandTest(unittest.TestCase):
 
     def run_skill(self, command, env):
         return subprocess.run(
-            command + ["skill"],
+            [*command, "skill"],
             env=env,
             cwd=self.root,
             capture_output=True,

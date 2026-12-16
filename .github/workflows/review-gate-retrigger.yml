@@ -2,17 +2,15 @@ name: review-gate-retrigger
 
 # Re-runs the required `review-gate` job IN PLACE (a new attempt of the same
 # check suite) when Codex posts a completion receipt or its typed summary
-# records code-review completion (the receipt can land a second before the
-# summary does), so the short gate re-reads current evidence. The summary's
-# compact, key-sorted JSON puts `code_review` first, so
-# `"status":"completed"},"security_review"` means code review completed even
-# while advisory security review is still running. It never runs the gate itself, which would add a
-# second same-named check suite on the head. Not a required check.
+# records a completed review (the receipt can land a second before the summary
+# does), so the short gate re-reads current evidence. It never runs the gate
+# itself, which would add a second same-named check suite on the head. Not a
+# required check.
 #
 # `issue_comment` workflows always run the default branch's copy of this
 # file, so a pull request cannot change what runs here with `actions: write`.
 # (A `pull_request_review` trigger would run the PR's own copy; it was
-# removed for that reason, Codex P1 on veteranbv/Homelab-Blueprint#13.)
+# removed for that reason.)
 #
 # The canonical gate is the trusted `review-gate-trusted.yml` run
 # (`pull_request_target`). A branch cut before the legacy `review-gate.yml`
@@ -22,7 +20,7 @@ name: review-gate-retrigger
 # The `if:` below admits only the exact Codex bot before any runner starts or
 # API call is made, so other commenters cannot trigger billed reruns. Comment
 # bodies are never interpolated into shell. Thread resolution, ready/reopen
-# and missed events have no trigger here: use `homelab pr recheck <n> --repo veteranbv/notedrop --yes`.
+# and missed events have no trigger here: use `homelab pr recheck <n> --repo <owner>/<repo> --yes`.
 
 on:
   # Intentional: runs the default branch's copy and only re-runs the gate for
@@ -45,17 +43,17 @@ jobs:
           && contains(github.event.comment.body, '<!-- codex-review-receipt:v1 -->'))
         || (github.event.action == 'edited'
           && contains(github.event.comment.body, '<!-- codex-review-state:v1 ')
-          && contains(github.event.comment.body, '"status":"completed"},"security_review"'))
+          && contains(github.event.comment.body, '"status":"completed"'))
       )
     # Job-level, not workflow-level: a workflow-level group lets an event whose
     # job is skipped by `if:` (e.g. a still-running summary edit) cancel the
-    # real rerun, as observed on PR549 (runs 40576244215/40576247488). Later
-    # admitted events supersede earlier ones; the survivor reads all evidence.
+    # real rerun. Later admitted events supersede earlier ones; the survivor
+    # reads all evidence.
     concurrency:
       group: review-gate-retrigger-${{ github.event.issue.number }}
       cancel-in-progress: true
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
+    timeout-minutes: 4
     steps:
       - name: Re-run the review-gate jobs for the current head
         env:
@@ -64,22 +62,37 @@ jobs:
           PR_NUMBER: ${{ github.event.issue.number }}
         run: |
           set -euo pipefail
-          head_sha=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.head.sha')
-          # A run belongs to this PR when it lists it; fork runs of
-          # pull_request_target list no PRs and match by head SHA alone.
+          errors=$(mktemp)
+          trap 'rm -f "${errors}"' EXIT
+
+          pr_json=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}")
+          pr_state=$(jq -r '.state // ""' <<<"${pr_json}")
+          if [ "${pr_state}" != "open" ]; then
+            echo "PR #${PR_NUMBER} is ${pr_state}; skipping review-gate retrigger."
+            exit 0
+          fi
+          head_sha=$(jq -r '.head.sha' <<<"${pr_json}")
+
+          # Prefer runs explicitly listing this PR; fall back to pull_request_target
+          # runs with empty pull_requests (fork PRs) for the same head_sha, and pick
+          # the newest matching run (highest id) so force-push-back history does not
+          # hard-fail retriggering.
           # shellcheck disable=SC2016  # $ENV is a jq variable, not shell expansion
-          select_pr='[.workflow_runs[] | select(
-            any(.pull_requests[]; .number == ($ENV.PR_NUMBER | tonumber))
-            or (.event == "pull_request_target" and (.pull_requests | length) == 0))]'
+          select_latest='
+            (.workflow_runs | map(select(any(.pull_requests[]; .number == ($ENV.PR_NUMBER | tonumber))))) as $exact
+            | (if ($exact | length) > 0 then $exact
+               else [.workflow_runs[] | select(.event == "pull_request_target" and (.pull_requests | length) == 0)]
+               end)
+            | if length > 0 then [max_by(.id)] else [] end'
+
           # Observed: a pull_request_target run's head_sha is the PR head, so the head_sha filter finds it.
           trusted=$(gh api \
             "repos/${REPO}/actions/workflows/review-gate-trusted.yml/runs?head_sha=${head_sha}&event=pull_request_target&per_page=100" \
-            --jq "${select_pr}")
+            --jq "${select_latest}")
           # Only a missing workflow (404) means no legacy gate; anything else fails.
-          errors=$(mktemp)
           if ! legacy=$(gh api \
             "repos/${REPO}/actions/workflows/review-gate.yml/runs?head_sha=${head_sha}&event=pull_request&per_page=100" \
-            --jq "${select_pr}" 2>"${errors}"); then
+            --jq "${select_latest}" 2>"${errors}"); then
             if ! grep -q "HTTP 404" "${errors}"; then
               cat "${errors}" >&2
               exit 1
@@ -87,10 +100,6 @@ jobs:
             legacy='[]'
           fi
           trusted_runs=$(jq 'length' <<<"${trusted}")
-          if [ "${trusted_runs}" -gt 1 ] || [ "$(jq 'length' <<<"${legacy}")" -gt 1 ]; then
-            echo "::error::Expected at most one trusted and one legacy review-gate run for ${head_sha}."
-            exit 1
-          fi
           if [ "${trusted_runs}" -eq 0 ]; then
             # Opened before the trusted gate landed: only a push starts its run.
             echo "::warning::No trusted review-gate run for ${head_sha}; push to the PR to start one."
@@ -98,17 +107,29 @@ jobs:
           jq -nr --argjson t "${trusted}" --argjson l "${legacy}" \
             '($t + $l)[] | "\(.id) \(.status)"' |
           while read -r run_id status; do
+            waited=0
+            while [ "${status}" != "completed" ] && [ "${waited}" -lt 90 ]; do
+              echo "Run ${run_id} is ${status}; waiting 5s before checking again (${waited}s/90s)."
+              sleep 5
+              waited=$((waited + 5))
+              status=$(gh api "repos/${REPO}/actions/runs/${run_id}" --jq '.status' </dev/null)
+            done
             if [ "${status}" != "completed" ]; then
-              # Never cancel or wait on a running gate; it reads live evidence.
-              echo "Run ${run_id} is still running; if it missed this receipt, run homelab pr recheck --repo veteranbv/notedrop."
+              echo "Run ${run_id} is still ${status} after ${waited}s; if it missed this receipt, run homelab pr recheck --repo ${REPO}."
+              continue
+            fi
+            live_pr=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '"\(.state) \(.head.sha)"' </dev/null)
+            read -r live_state live_head <<<"${live_pr}"
+            if [ "${live_state}" != "open" ] || [ "${live_head}" != "${head_sha}" ]; then
+              echo "PR #${PR_NUMBER} moved (state=${live_state}, head=${live_head}); skipping rerun for ${head_sha}."
               continue
             fi
             job_id=$(gh api "repos/${REPO}/actions/runs/${run_id}/jobs?filter=latest&per_page=100" \
-              --jq '[.jobs[] | select(.name == "review-gate")] | if length == 1 then .[0].id else empty end')
+              --jq '[.jobs[] | select(.name == "review-gate")] | if length == 1 then .[0].id else empty end' </dev/null)
             if [ -z "${job_id}" ]; then
               echo "::error::Run ${run_id} has no single review-gate job."
               exit 1
             fi
-            gh api -X POST "repos/${REPO}/actions/jobs/${job_id}/rerun"
+            gh api -X POST "repos/${REPO}/actions/jobs/${job_id}/rerun" </dev/null
             echo "Re-ran review-gate job ${job_id} (run ${run_id}) for ${head_sha}."
           done

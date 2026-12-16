@@ -49,18 +49,52 @@ jobs:
           set -euo pipefail
           uv build --out-dir dist
           python - <<'PY'
-          import glob, sys, zipfile
+          import glob, sys, tarfile, zipfile
 
           wheels = glob.glob("dist/notedrop-*.whl")
           if len(wheels) != 1:
               print(f"Expected 1 wheel in dist/, found {wheels!r}", file=sys.stderr)
               sys.exit(1)
           with zipfile.ZipFile(wheels[0]) as zf:
-              if "notedrop/SKILL.md" not in zf.namelist():
+              names = zf.namelist()
+              if "notedrop/SKILL.md" not in names:
                   print("Built wheel is missing notedrop/SKILL.md", file=sys.stderr)
                   sys.exit(1)
-          print(f"Verified wheel contents: {wheels[0]}")
+              metadata_files = [n for n in names if n.endswith(".dist-info/METADATA")]
+              if len(metadata_files) != 1:
+                  print(f"Expected 1 METADATA file in wheel, found {metadata_files!r}", file=sys.stderr)
+                  sys.exit(1)
+              metadata = zf.read(metadata_files[0]).decode("utf-8")
+              requires = [
+                  line for line in metadata.splitlines()
+                  if line.lower().startswith("requires-dist:")
+              ]
+              if requires:
+                  print(f"Wheel must have zero runtime dependencies, found: {requires!r}", file=sys.stderr)
+                  sys.exit(1)
+          print(f"Verified wheel contents and zero Requires-Dist: {wheels[0]}")
+
+          sdists = glob.glob("dist/notedrop-*.tar.gz")
+          if len(sdists) != 1:
+              print(f"Expected 1 sdist in dist/, found {sdists!r}", file=sys.stderr)
+              sys.exit(1)
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              members = tf.getnames()
+              for required_suffix in ("/notedrop/SKILL.md", "/LICENSE"):
+                  if not any(m.endswith(required_suffix) for m in members):
+                      print(f"Built sdist is missing {required_suffix.lstrip('/')}", file=sys.stderr)
+                      sys.exit(1)
+          print(f"Verified sdist contents: {sdists[0]}")
           PY
+      - name: Smoke-test wheel in isolated virtualenv
+        run: |
+          set -euo pipefail
+          smoke_venv="${RUNNER_TEMP}/notedrop-smoke"
+          python -m venv "${smoke_venv}"
+          "${smoke_venv}/bin/pip" install --no-deps --no-index dist/notedrop-*.whl
+          "${smoke_venv}/bin/notedrop" --help >/dev/null
+          "${smoke_venv}/bin/notedrop" skill > "${RUNNER_TEMP}/installed-skill.md"
+          cmp -s notedrop/SKILL.md "${RUNNER_TEMP}/installed-skill.md"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-dists

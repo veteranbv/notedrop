@@ -74,8 +74,13 @@ changes to publication, routing, read receipts, and replication behavior.
 Use temporary directories and synthetic identities. Never test with real
 mailboxes, credentials, or provider chat histories.
 
-For CI changes, also run `python3 -m unittest discover -s .github/scripts -v`,
-`python3 .github/scripts/check_workflow_pinning.py`, and `actionlint`.
+For CI or formal-spec changes, also run
+`python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v`,
+`python3 .github/scripts/check_workflow_pinning.py`,
+`python3 .github/scripts/check_tla.py specs`,
+`ruff check notedrop tests .github/scripts bin/notedrop`,
+`ruff format --check notedrop tests .github/scripts bin/notedrop`,
+`actionlint`, and `zizmor --offline .github`.
 See docs/ci.md for the exact-commit Codex gate and contribution requirements.
 
 Do not add provider integrations, background polling, global shell changes,

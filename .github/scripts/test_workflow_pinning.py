@@ -4,7 +4,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from check_workflow_pinning import scan_workflows
+from check_workflow_pinning import (
+    TRUSTED_PRT_WORKFLOWS,
+    Violation,
+    format_violations,
+    scan_workflows,
+)
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / "workflows"
 
@@ -77,6 +82,117 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertNotIn("actions/checkout", workflow)
         for body in ("comment.body", "review.body"):
             self.assertNotIn(f"${{{{ github.event.{body} }}}}", workflow)
+        self.assertIn('!= "open"', workflow)
+        self.assertNotIn('"status":"completed"},"security_review"', workflow)
+        self.assertIn('"status":"completed"', workflow)
+        self.assertIn("max_by(.id)", workflow)
+        self.assertNotIn("--repo veteranbv/notedrop", workflow)
+        self.assertNotIn('conclusion}" = "success"', workflow)
+
+    def test_rejects_unpinned_docker_and_uppercase_sha(self):
+        valid_digest = "a" * 64
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "ci.yml").write_text(
+                "steps:\n"
+                "  - uses: docker://alpine:latest\n"
+                "  - uses: docker://alpine@sha256:deadbeef\n"
+                f"  - uses: docker://alpine@sha256:{'A' * 64}\n"
+                f"  - uses: docker://alpine:3.20@sha256:{valid_digest}\n"
+                f"  - uses: owner/action@{'A' * 40}\n"
+                f"  - uses: owner/action@{'a' * 40}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual([v.line for v in scan_workflows(root)], [2, 3, 4, 6])
+
+    def test_scans_composite_actions_under_github_actions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            gh_dir = Path(directory) / ".github"
+            wf_dir = gh_dir / "workflows"
+            action_dir = gh_dir / "actions" / "helper"
+            wf_dir.mkdir(parents=True)
+            action_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(
+                f"steps:\n  - uses: actions/checkout@{'a' * 40}\n",
+                encoding="utf-8",
+            )
+            (action_dir / "action.yml").write_text(
+                "runs:\n"
+                "  using: composite\n"
+                "  steps:\n"
+                "    - uses: actions/checkout@v4\n"
+                "    - uses: docker://alpine:latest\n"
+                f"    - uses: actions/setup-python@{'b' * 40}\n",
+                encoding="utf-8",
+            )
+            found = [(v.path.name, v.line) for v in scan_workflows(wf_dir)]
+        self.assertEqual(found, [("action.yml", 4), ("action.yml", 5)])
+
+    def test_workflow_run_is_always_disallowed(self):
+        files = {
+            "review-gate-trusted.yml": "on:\n  workflow_run:\n    workflows: [CI]\n",
+            "other.yml": "on: [push, workflow_run]\n",
+            "comment.yml": "on:\n  push:  # workflow_run mentioned in comment\n",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, text in files.items():
+                (root / name).write_text(text, encoding="utf-8")
+            found = sorted((v.path.name, v.line, v.value) for v in scan_workflows(root))
+        self.assertEqual(
+            found,
+            [
+                ("other.yml", 1, "workflow_run"),
+                ("review-gate-trusted.yml", 2, "workflow_run"),
+            ],
+        )
+
+    def test_format_violations_footer_lists_all_trusted_prt_workflows(self):
+        formatted = format_violations(
+            [Violation(Path(".github/workflows/bad.yml"), 3, "pull_request_target", "disallowed")]
+        )
+        for workflow_name in sorted(TRUSTED_PRT_WORKFLOWS):
+            self.assertIn(workflow_name, formatted)
+        self.assertIn("workflow_run", formatted)
+
+    def test_dependabot_auto_merge_security_invariants(self):
+        workflow = (WORKFLOWS / "dependabot-auto-merge.yml").read_text(encoding="utf-8")
+        self.assertIn("permissions: {}", workflow)
+        self.assertIn("concurrency:", workflow)
+        self.assertIn("github.event.pull_request.user.id == 49699333", workflow)
+        self.assertIn("github.event.pull_request.user.login == 'dependabot[bot]'", workflow)
+        self.assertIn(
+            "github.event.pull_request.head.repo.full_name == github.repository",
+            workflow,
+        )
+        self.assertIn("steps.metadata.outputs.package-ecosystem == 'github-actions'", workflow)
+        self.assertNotIn("!= 'docker-compose'", workflow)
+        self.assertNotIn("!= 'opentofu'", workflow)
+        self.assertNotIn("actions/checkout", workflow)
+
+    def test_ci_and_release_guardrail_invariants(self):
+        ci = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("\npermissions: {}\n", ci)
+        self.assertIn(
+            "README.md|docs/protocol.md|docs/commands.md|docs/host-integrations.md|docs/ci.md",
+            ci,
+        )
+        self.assertNotIn("AGENTS\\.md", ci)
+        self.assertIn("--no-renames --raw", ci)
+        self.assertIn('ruff" check notedrop tests .github/scripts bin/notedrop', ci)
+        self.assertIn('ruff" format --check notedrop tests .github/scripts bin/notedrop', ci)
+        self.assertIn('zizmor" --offline .github\n', ci)
+        self.assertIn("check_tla.py specs", ci)
+
+        release = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("tarfile", release)
+        self.assertIn("/LICENSE", release)
+        self.assertIn("requires-dist:", release)
+        self.assertIn("--no-deps --no-index", release)
+
+        dependabot = (WORKFLOWS.parent / "dependabot.yml").read_text(encoding="utf-8")
+        self.assertIn("cooldown:", dependabot)
+        self.assertIn("default-days: 7", dependabot)
 
 
 if __name__ == "__main__":

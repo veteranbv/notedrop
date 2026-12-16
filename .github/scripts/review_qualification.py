@@ -1,9 +1,10 @@
 """Short exact-version review verdict for the required `review-gate` check.
 
-Runs from a checkout of the PR's BASE commit, never PR content, and reads only
-live GitHub metadata with a read-only token. It never waits for a model: the
-verdict is computed once from current evidence and the job ends. Late review
-events are reconciled by re-running this job in place (the maintainer's `pr recheck`).
+Runs from a checkout of the default-branch tip, never PR content or a PR-chosen
+base branch, and reads only live GitHub metadata with a read-only token. It
+never waits for a model: the verdict is computed once from current evidence and
+the job ends. Late review events are reconciled by re-running this job in place
+(the maintainer's `pr recheck`).
 
 Standard-library only, executed with `python3 -I` beside the trusted
 `review_contract.py`.
@@ -38,7 +39,13 @@ def _load_contract() -> ModuleType:
 def gh(args: list[str]) -> object:
     """`gh` JSON call with a short, bounded retry for transient API failures."""
     for attempt in range(1, ATTEMPTS + 1):
-        result = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=60)
+        try:
+            result = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired as exc:
+            if attempt == ATTEMPTS:
+                raise RuntimeError(f"gh {args[:2]} timed out after {exc.timeout}s") from exc
+            time.sleep(5 * attempt)
+            continue
         if result.returncode == 0:
             return json.loads(result.stdout)
         if attempt == ATTEMPTS:
