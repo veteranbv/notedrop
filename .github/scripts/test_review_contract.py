@@ -15,12 +15,15 @@ import ast
 import copy
 import importlib.util
 import json
+import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 CONTRACT = HERE / "review_contract.py"
+QUALIFICATION = HERE / "review_qualification.py"
 FIXTURE = HERE / "fixtures" / "codex_review" / "synthetic_review.json"
 
 _spec = importlib.util.spec_from_file_location("review_contract", CONTRACT)
@@ -29,7 +32,14 @@ rc = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = rc  # dataclasses resolve annotations via sys.modules
 _spec.loader.exec_module(rc)
 
+_qspec = importlib.util.spec_from_file_location("review_qualification", QUALIFICATION)
+assert _qspec is not None and _qspec.loader is not None
+rq = importlib.util.module_from_spec(_qspec)
+sys.modules[_qspec.name] = rq
+_qspec.loader.exec_module(rq)
+
 TRAILER = "Co-Authored-By: Claude <noreply@example.test>"
+DEPENDABOT_EMAIL = "49699333+dependabot[bot]@users.noreply.github.com"
 
 
 def _base() -> dict:
@@ -38,6 +48,47 @@ def _base() -> dict:
 
 def _request(snapshot: dict) -> dict:
     return next(c for c in snapshot["comments"] if c["body"].startswith("@codex"))
+
+
+def _summary_comment(snapshot: dict) -> dict:
+    return next(
+        c
+        for c in snapshot["comments"]
+        if c["author"] == rc.BOT_LOGIN
+        and c["body"].startswith("<!-- codex-pull-request-review-summary -->")
+    )
+
+
+def _replace_summary_state(snapshot: dict, state: dict) -> None:
+    comment = _summary_comment(snapshot)
+    encoded = json.dumps(state, sort_keys=True, separators=(",", ":"))
+    comment["body"] = rc._STATE_RE.sub(f"<!-- codex-review-state:v1 {encoded} -->", comment["body"])
+
+
+def _exempt_docs_snapshot() -> dict:
+    snapshot = _base()
+    snapshot["changed_files"] = ["docs/sync.md"]
+    snapshot["has_renamed_files"] = False
+    snapshot["comments"].remove(_request(snapshot))
+    return snapshot
+
+
+def _dependabot_snapshot(title: str = "Bump foo from 1.2.3 to 1.2.4") -> dict:
+    snapshot = _base()
+    snapshot["pr_author"] = "dependabot[bot]"
+    snapshot["title"] = title
+    snapshot["changed_files"] = ["uv.lock"]
+    snapshot["has_renamed_files"] = False
+    snapshot["comments"] = []
+    snapshot["commits"] = [
+        {
+            "sha": snapshot["head_sha"],
+            "message": title,
+            "author_email": DEPENDABOT_EMAIL,
+            "committer_email": DEPENDABOT_EMAIL,
+        }
+    ]
+    return snapshot
 
 
 class ReviewContractSmokeTest(unittest.TestCase):
@@ -100,6 +151,406 @@ class ReviewContractSmokeTest(unittest.TestCase):
         snapshot = copy.deepcopy(_base())
         snapshot["commits"][0]["message"] += f"\n\n{TRAILER}"
         self.assertFalse(rc.evaluate(snapshot).qualified)
+
+    # F-2 / SEC-06: advisory security_review and exempt code_review summary integrity
+    def test_exempt_advisory_security_null_findings_without_clean_receipt_blocks(self) -> None:
+        snapshot = _exempt_docs_snapshot()
+        head = snapshot["head_sha"]
+        # Remove clean security receipt so null findings are unverified.
+        snapshot["comments"] = [
+            c for c in snapshot["comments"] if "Codex Security Review" not in c["body"]
+        ]
+        _replace_summary_state(
+            snapshot,
+            {
+                "code_review": {
+                    "commit_sha": head,
+                    "has_any_findings": False,
+                    "has_unresolved_findings": False,
+                    "status": "completed",
+                },
+                "security_review": {
+                    "commit_sha": head,
+                    "has_any_findings": None,
+                    "has_unresolved_findings": None,
+                    "status": "completed",
+                },
+            },
+        )
+        self.assert_blocked(snapshot, "security_review:findings_unknown")
+
+    def test_exempt_advisory_security_null_findings_with_clean_receipt_passes(self) -> None:
+        snapshot = _exempt_docs_snapshot()
+        head = snapshot["head_sha"]
+        _replace_summary_state(
+            snapshot,
+            {
+                "code_review": {
+                    "commit_sha": head,
+                    "has_any_findings": False,
+                    "has_unresolved_findings": False,
+                    "status": "completed",
+                },
+                "security_review": {
+                    "commit_sha": head,
+                    "has_any_findings": None,
+                    "has_unresolved_findings": None,
+                    "status": "completed",
+                },
+            },
+        )
+        verdict = rc.evaluate(snapshot)
+        self.assertTrue(verdict.qualified, verdict.reasons)
+
+    def test_exempt_advisory_security_unknown_status_blocks(self) -> None:
+        snapshot = _exempt_docs_snapshot()
+        head = snapshot["head_sha"]
+        _replace_summary_state(
+            snapshot,
+            {
+                "code_review": {
+                    "commit_sha": head,
+                    "has_any_findings": False,
+                    "has_unresolved_findings": False,
+                    "status": "completed",
+                },
+                "security_review": {
+                    "commit_sha": head,
+                    "has_any_findings": None,
+                    "has_unresolved_findings": None,
+                    "status": "failed",
+                },
+            },
+        )
+        self.assert_blocked(snapshot, "security_review:summary_kind_unknown")
+
+    def test_exempt_advisory_security_missing_entry_blocks(self) -> None:
+        snapshot = _exempt_docs_snapshot()
+        head = snapshot["head_sha"]
+        _replace_summary_state(
+            snapshot,
+            {
+                "code_review": {
+                    "commit_sha": head,
+                    "has_any_findings": False,
+                    "has_unresolved_findings": False,
+                    "status": "completed",
+                },
+            },
+        )
+        self.assert_blocked(snapshot, "security_review:summary_kind_missing")
+
+    def test_exempt_advisory_security_row_contradiction_blocks(self) -> None:
+        snapshot = _exempt_docs_snapshot()
+        summary = _summary_comment(snapshot)
+        summary["body"] = summary["body"].replace(
+            "| 🔒 **Security Review** | ✅ **Completed**",
+            "| 🔒 **Security Review** | ⏳ **Running**",
+        )
+        self.assert_blocked(snapshot, "security_review:summary_row_contradicts_state")
+
+    def test_stale_advisory_security_null_findings_without_clean_receipt_blocks(self) -> None:
+        snapshot = _base()
+        head = snapshot["head_sha"]
+        # Security review completed at 05:13:33; move owner request after security completion
+        # while keeping code review completion + receipt after the newer request.
+        req = _request(snapshot)
+        req["created_at"] = "2026-10-27T05:14:00Z"
+        summary = _summary_comment(snapshot)
+        summary["body"] = summary["body"].replace(
+            "2026-10-27T05:12:38.822039Z",
+            "2026-10-27T05:15:00.000000Z",
+        )
+        for comment in snapshot["comments"]:
+            if comment["id"] == 1003:
+                comment["created_at"] = "2026-10-27T05:14:59Z"
+        # Drop clean security receipt so null findings cannot be verified clean.
+        snapshot["comments"] = [
+            c for c in snapshot["comments"] if "Codex Security Review" not in c["body"]
+        ]
+        _replace_summary_state(
+            snapshot,
+            {
+                "code_review": {
+                    "commit_sha": head,
+                    "has_any_findings": False,
+                    "has_unresolved_findings": False,
+                    "status": "completed",
+                },
+                "security_review": {
+                    "commit_sha": head,
+                    "has_any_findings": None,
+                    "has_unresolved_findings": None,
+                    "status": "completed",
+                },
+            },
+        )
+        self.assert_blocked(snapshot, "security_review:findings_unknown")
+
+    def test_exempt_code_review_missing_entry_and_row_contradiction_block(self) -> None:
+        missing_snap = _exempt_docs_snapshot()
+        head = missing_snap["head_sha"]
+        _replace_summary_state(
+            missing_snap,
+            {
+                "security_review": {
+                    "commit_sha": head,
+                    "has_any_findings": False,
+                    "has_unresolved_findings": False,
+                    "status": "completed",
+                },
+            },
+        )
+        self.assert_blocked(missing_snap, "code_review:summary_kind_missing")
+
+        contradict_snap = _exempt_docs_snapshot()
+        summary = _summary_comment(contradict_snap)
+        summary["body"] = summary["body"].replace(
+            "| 📝 **Code Review** | ✅ **Completed**",
+            "| 📝 **Code Review** | ⏳ **Running**",
+        )
+        self.assert_blocked(contradict_snap, "code_review:summary_row_contradicts_state")
+
+    # F-6 / SEC-17: exact Dependabot email regex in _identity_violations
+    def test_spoofed_dependabot_substring_email_blocks(self) -> None:
+        for spoofed in (
+            "12345+evil-dependabot[bot]@users.noreply.github.com",
+            "99999999+dependabot[bot]@users.noreply.github.com",
+            "evildependabot[bot]@users.noreply.github.com",
+        ):
+            with self.subTest(email=spoofed):
+                snapshot = copy.deepcopy(_base())
+                snapshot["commits"][0]["author_email"] = spoofed
+                self.assert_blocked(snapshot, f"non_owner_commit:{snapshot['head_sha'][:7]}")
+
+    def test_exact_dependabot_emails_allowed(self) -> None:
+        for valid in (
+            "49699333+dependabot[bot]@users.noreply.github.com",
+            "dependabot[bot]@users.noreply.github.com",
+        ):
+            with self.subTest(email=valid):
+                snapshot = copy.deepcopy(_base())
+                snapshot["commits"][0]["author_email"] = valid
+                snapshot["commits"][0]["committer_email"] = valid
+                verdict = rc.evaluate(snapshot)
+                self.assertTrue(verdict.qualified, verdict.reasons)
+
+    # F-5 / SEC-07: dependabot_minor_or_patch commit identity & all-semver validation
+    def test_dependabot_exemption_requires_all_commits_from_dependabot(self) -> None:
+        ok_snap = _dependabot_snapshot()
+        self.assertEqual(rc.review_exemption(ok_snap), "dependabot_minor_or_patch")
+        self.assertTrue(rc.evaluate(ok_snap).qualified)
+
+        # Real GitHub Dependabot commits use GitHub web-flow committer noreply@github.com.
+        webflow_snap = _dependabot_snapshot()
+        webflow_snap["commits"][0]["committer_email"] = "noreply@github.com"
+        self.assertEqual(rc.review_exemption(webflow_snap), "dependabot_minor_or_patch")
+        self.assertTrue(rc.evaluate(webflow_snap).qualified)
+
+        webflow_upper = _dependabot_snapshot()
+        webflow_upper["commits"][0]["committer_email"] = "NOREPLY@GITHUB.COM"
+        self.assertEqual(rc.review_exemption(webflow_upper), "dependabot_minor_or_patch")
+
+        # Non-Dependabot author with GitHub web-flow committer must NOT be exempted.
+        non_dep_author = _dependabot_snapshot()
+        non_dep_author["commits"][0]["author_email"] = "1+example-owner@users.noreply.github.com"
+        non_dep_author["commits"][0]["committer_email"] = "noreply@github.com"
+        self.assertIsNone(rc.review_exemption(non_dep_author))
+
+        empty_commits = _dependabot_snapshot()
+        empty_commits["commits"] = []
+        self.assertIsNone(rc.review_exemption(empty_commits))
+
+        mixed_commits = _dependabot_snapshot()
+        mixed_commits["commits"].append(
+            {
+                "sha": "1" * 40,
+                "message": "Extra non-dependabot commit",
+                "author_email": "1+example-owner@users.noreply.github.com",
+                "committer_email": "1+example-owner@users.noreply.github.com",
+            }
+        )
+        self.assertIsNone(rc.review_exemption(mixed_commits))
+
+        non_dep_committer = _dependabot_snapshot()
+        non_dep_committer["commits"][0]["committer_email"] = (
+            "1+example-owner@users.noreply.github.com"
+        )
+        self.assertIsNone(rc.review_exemption(non_dep_committer))
+
+    def test_dependabot_exemption_checks_all_semver_matches_and_zero_major(self) -> None:
+        # Multi-bump title containing a major bump must not be exempted.
+        multi_major = _dependabot_snapshot("Bump a from 1.0.0 to 1.0.1 and b from 1.0.0 to 2.0.0")
+        self.assertIsNone(rc.review_exemption(multi_major))
+
+        # Keyword + major bump in title must not be exempted.
+        keyword_major = _dependabot_snapshot("Bump minor-and-patch from 1.0.0 to 2.0.0")
+        self.assertIsNone(rc.review_exemption(keyword_major))
+
+        # 0.x minor bump is breaking in SemVer and must not be exempted.
+        zero_minor = _dependabot_snapshot("Bump foo from 0.1.0 to 0.2.0")
+        self.assertIsNone(rc.review_exemption(zero_minor))
+
+        # 0.x patch bump is allowed.
+        zero_patch = _dependabot_snapshot("Bump foo from 0.1.0 to 0.1.1")
+        self.assertEqual(rc.review_exemption(zero_patch), "dependabot_minor_or_patch")
+
+        # Multi-bump where every bump is minor/patch is allowed.
+        multi_ok = _dependabot_snapshot("Bump a from 1.0.0 to 1.1.0 and b from 0.2.1 to 0.2.2")
+        self.assertEqual(rc.review_exemption(multi_ok), "dependabot_minor_or_patch")
+
+    # F-7: edited request filtered in _latest_request and recoverable via newer unedited request
+    def test_edited_request_ignored_by_latest_request_and_recoverable(self) -> None:
+        # Edited request alone must block and NOT report code_review completed.
+        edited_only = _base()
+        _request(edited_only)["edited"] = True
+        verdict = rc.evaluate(edited_only)
+        self.assertFalse(verdict.qualified)
+        self.assertIn("request_edited", verdict.reasons)
+        self.assertNotEqual(verdict.kinds["code_review"].state, "completed")
+
+        # Posting a strictly newer unedited request after both created_at and
+        # last_edited_at recovers cleanly with fresh review + receipt.
+        recovered = _base()
+        old_req = _request(recovered)
+        old_req["edited"] = True
+        old_req["created_at"] = "2026-10-27T05:10:37Z"
+        old_req["last_edited_at"] = "2026-10-27T05:10:38Z"
+        recovered["comments"].append(
+            {
+                "id": 1005,
+                "author": recovered["owner"],
+                "author_type": "User",
+                "created_at": "2026-10-27T05:10:39Z",
+                "edited": False,
+                "body": f"@codex review {recovered['head_sha']}",
+            }
+        )
+        verdict = rc.evaluate(recovered)
+        self.assertTrue(verdict.qualified, verdict.reasons)
+        self.assertEqual(verdict.requests["code_review"]["id"], 1005)
+
+        # Fail closed if edited request has created_at < latest < last_edited_at.
+        edited_after_latest = copy.deepcopy(recovered)
+        _request(edited_after_latest)["last_edited_at"] = "2026-10-27T05:10:45Z"
+        self.assert_blocked(edited_after_latest, "request_edited")
+
+        # Fail closed if edited=True and last_edited_at is missing.
+        missing_edited_at = copy.deepcopy(recovered)
+        del _request(missing_edited_at)["last_edited_at"]
+        self.assert_blocked(missing_edited_at, "request_edited")
+
+        # Verify GraphQL _comment() preserves lastEditedAt in last_edited_at.
+        parsed_comment = rc._comment(
+            {
+                "databaseId": 77,
+                "createdAt": "2026-10-27T05:10:37Z",
+                "lastEditedAt": "2026-10-27T05:10:38Z",
+                "body": "hello",
+                "author": {"__typename": "User", "login": "example-owner"},
+            }
+        )
+        self.assertTrue(parsed_comment["edited"])
+        self.assertEqual(parsed_comment["last_edited_at"], "2026-10-27T05:10:38Z")
+
+        # An edited request newer than an earlier unedited request must still block.
+        newer_edited = _base()
+        newer_edited["comments"].append(
+            {
+                "id": 1006,
+                "author": newer_edited["owner"],
+                "author_type": "User",
+                "created_at": "2026-10-27T05:10:40Z",
+                "last_edited_at": "2026-10-27T05:10:41Z",
+                "edited": True,
+                "body": f"@codex review {newer_edited['head_sha']}",
+            }
+        )
+        self.assert_blocked(newer_edited, "request_edited")
+
+    def test_pre_epoch_clean_security_receipt_does_not_certify_post_epoch_null_findings(
+        self,
+    ) -> None:
+        snapshot = _exempt_docs_snapshot()
+        head = snapshot["head_sha"]
+        # Clean security receipt was posted at 05:13:32Z BEFORE lifecycle reset at 05:14:00Z.
+        snapshot["lifecycle_events"] = [
+            {"type": "BaseRefChangedEvent", "created_at": "2026-10-27T05:14:00Z"}
+        ]
+        summary = _summary_comment(snapshot)
+        summary["body"] = summary["body"].replace(
+            "2026-10-27T05:13:33.587046Z",
+            "2026-10-27T05:15:00.000000Z",
+        )
+        _replace_summary_state(
+            snapshot,
+            {
+                "code_review": {
+                    "commit_sha": head,
+                    "has_any_findings": False,
+                    "has_unresolved_findings": False,
+                    "status": "completed",
+                },
+                "security_review": {
+                    "commit_sha": head,
+                    "has_any_findings": None,
+                    "has_unresolved_findings": None,
+                    "status": "completed",
+                },
+            },
+        )
+        self.assert_blocked(snapshot, "security_review:findings_unknown")
+
+        # Once a post-epoch clean receipt arrives, it qualifies cleanly.
+        for comment in snapshot["comments"]:
+            if comment["id"] == 1004:
+                comment["created_at"] = "2026-10-27T05:14:59Z"
+        verdict = rc.evaluate(snapshot)
+        self.assertTrue(verdict.qualified, verdict.reasons)
+
+    def test_exempt_advisory_security_not_run_passes(self) -> None:
+        snapshot = _exempt_docs_snapshot()
+        head = snapshot["head_sha"]
+        summary = _summary_comment(snapshot)
+        summary["body"] = rc._SECURITY_MARKER_RE.sub("", summary["body"])
+        summary["body"] = "\n".join(
+            line for line in summary["body"].splitlines() if "**Security Review**" not in line
+        )
+        _replace_summary_state(
+            snapshot,
+            {
+                "code_review": {
+                    "commit_sha": head,
+                    "has_any_findings": False,
+                    "has_unresolved_findings": False,
+                    "status": "completed",
+                },
+                "security_review": {
+                    "commit_sha": None,
+                    "has_any_findings": None,
+                    "has_unresolved_findings": None,
+                    "status": None,
+                },
+            },
+        )
+        verdict = rc.evaluate(snapshot)
+        self.assertTrue(verdict.qualified, verdict.reasons)
+
+    # F-14: review_qualification.gh catches TimeoutExpired inside retry loop
+    def test_qualification_gh_retries_on_timeout_and_raises_runtime_error(self) -> None:
+        with (
+            mock.patch.object(
+                rq.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(cmd=["gh", "api"], timeout=60),
+            ) as run_mock,
+            mock.patch.object(rq.time, "sleep") as sleep_mock,
+            self.assertRaises(RuntimeError) as ctx,
+        ):
+            rq.gh(["api", "graphql"])
+        self.assertEqual(run_mock.call_count, rq.ATTEMPTS)
+        self.assertEqual(sleep_mock.call_count, rq.ATTEMPTS - 1)
+        self.assertIn("timed out", str(ctx.exception))
 
 
 if __name__ == "__main__":

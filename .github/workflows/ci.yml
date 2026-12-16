@@ -4,8 +4,7 @@ on:
   pull_request:
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
@@ -15,6 +14,8 @@ jobs:
   changes:
     runs-on: ubuntu-slim
     timeout-minutes: 2
+    permissions:
+      contents: read
     outputs:
       docs_only: ${{ steps.filter.outputs.docs_only }}
     steps:
@@ -33,26 +34,44 @@ jobs:
             echo "docs_only=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          mapfile -t files < <(git diff --no-renames --name-only "${BASE_SHA}...HEAD")
-          if [[ "${#files[@]}" -eq 0 ]]; then
+          diff_out=$(git diff --no-renames --raw "${BASE_SHA}...HEAD")
+          if [[ -z "${diff_out}" ]]; then
             echo "docs_only=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           docs_only="true"
-          for f in "${files[@]}"; do
+          file_count=0
+          while IFS=$'\t' read -r meta f; do
+            file_count=$((file_count + 1))
+            read -r old_mode new_mode _old_sha _new_sha status _extra <<<"${meta#:}"
+            if [[ -z "${f:-}" || -n "${_extra:-}" ]]; then
+              docs_only="false"
+              break
+            fi
+            # Only regular non-executable files (100644) may qualify as docs-only;
+            # symlinks (120000), executables (100755), or typechanges run full CI.
+            if [[ "${old_mode}" != "000000" && "${old_mode}" != "100644" ]] || \
+               [[ "${new_mode}" != "000000" && "${new_mode}" != "100644" ]]; then
+              docs_only="false"
+              break
+            fi
+            if [[ "${status}" != "A" && "${status}" != "M" && "${status}" != "D" ]]; then
+              docs_only="false"
+              break
+            fi
             case "$f" in
-              README.md|docs/protocol.md|docs/commands.md)
+              README.md|docs/protocol.md|docs/commands.md|docs/host-integrations.md|docs/ci.md)
                 docs_only="false"
                 break
                 ;;
             esac
-            if [[ ! "$f" =~ ^(docs/.*\.md|README\.md|AGENTS\.md)$ ]]; then
+            if [[ ! "$f" =~ ^docs/.*\.md$ ]]; then
               docs_only="false"
               break
             fi
-          done
+          done <<< "${diff_out}"
           echo "docs_only=${docs_only}" >> "$GITHUB_OUTPUT"
-          echo "Classified ${#files[@]} changed files: docs_only=${docs_only}"
+          echo "Classified ${file_count} changed files: docs_only=${docs_only}"
 
   tests:
     name: tests (${{ matrix.os }}, Python ${{ matrix.python }})
@@ -60,6 +79,8 @@ jobs:
     if: ${{ needs.changes.outputs.docs_only != 'true' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -80,6 +101,8 @@ jobs:
     if: ${{ needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -97,12 +120,24 @@ jobs:
           printf '%s  %s\n' "${RUFF_SHA256}" "${archive}" | sha256sum --check --strict
           mkdir -p "${RUNNER_TEMP}/notedrop-ruff"
           tar -xzf "${archive}" -C "${RUNNER_TEMP}/notedrop-ruff" --strip-components=1
-          "${RUNNER_TEMP}/notedrop-ruff/ruff" check notedrop tests .github/scripts
-          "${RUNNER_TEMP}/notedrop-ruff/ruff" format --check notedrop tests .github/scripts
+          "${RUNNER_TEMP}/notedrop-ruff/ruff" check notedrop tests .github/scripts bin/notedrop
+          "${RUNNER_TEMP}/notedrop-ruff/ruff" format --check notedrop tests .github/scripts bin/notedrop
       - name: Test review authorization and freshness
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
-      - name: Check immutable action references and pull_request_target use
+      - name: Check immutable action references and privileged triggers
         run: python3 .github/scripts/check_workflow_pinning.py
+      - name: Model-check TLA+ specifications with TLC
+        env:
+          TLA2TOOLS_VERSION: '1.7.4'
+          TLA2TOOLS_SHA256: '936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88'
+        run: |
+          set -euo pipefail
+          jar="${RUNNER_TEMP}/tla2tools.jar"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/tlaplus/tlaplus/releases/download/v${TLA2TOOLS_VERSION}/tla2tools.jar" \
+            --output "${jar}"
+          printf '%s  %s\n' "${TLA2TOOLS_SHA256}" "${jar}" | sha256sum --check --strict
+          TLA2TOOLS_JAR="${jar}" python3 .github/scripts/check_tla.py specs
       - name: Audit workflow security
         # Offline static audit: privileged triggers, injection, credential
         # persistence and permissions. Intentional exceptions carry an inline
@@ -119,7 +154,7 @@ jobs:
           printf '%s  %s\n' "${ZIZMOR_SHA256}" "${archive}" | sha256sum --check --strict
           mkdir -p "${RUNNER_TEMP}/notedrop-zizmor"
           tar -xzf "${archive}" -C "${RUNNER_TEMP}/notedrop-zizmor" zizmor
-          "${RUNNER_TEMP}/notedrop-zizmor/zizmor" --offline .github/workflows
+          "${RUNNER_TEMP}/notedrop-zizmor/zizmor" --offline .github
       - name: Validate workflow syntax and embedded shell
         env:
           ACTIONLINT_VERSION: '1.7.12'

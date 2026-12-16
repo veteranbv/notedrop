@@ -36,7 +36,7 @@ class PublishedContractTest(unittest.TestCase):
         epilog = parser().epilog
         self.assertIn("Exit codes:", epilog)
         documented = _exit_codes(epilog)
-        self.assertTrue(EXIT_CODES <= documented)
+        self.assertTrue(documented >= EXIT_CODES)
         commands = (REPO / "docs/commands.md").read_text()
         protocol = (REPO / "docs/protocol.md").read_text()
         for code in documented:

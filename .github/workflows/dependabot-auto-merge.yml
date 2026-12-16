@@ -1,17 +1,17 @@
 name: Dependabot Auto-Merge
 
 # Automatically enables GitHub auto-merge (squash) on Dependabot minor/patch
-# PRs for application/tooling ecosystems. Required CI checks and branch
-# protection still gate every merge; major bumps, docker-compose stacks, and
-# OpenTofu provider bumps remain manual.
+# PRs for the explicitly allowlisted `github-actions` ecosystem. Required CI
+# checks and branch protection still gate every merge; major bumps and all
+# other ecosystems remain manual.
 #
-# Trust: `pull_request_target` never checks out or executes PR code. It reads
-# Dependabot metadata from GitHub's API and calls `gh pr merge --auto`.
-# Owner policy explicitly allows `--auto` for Dependabot PRs only: `.github/`
-# paths are excluded from the review exemption in `review_contract.py`, so
-# workflow changes still require an owner-requested Codex review and cannot
-# forge `review-gate`. For `github-actions` PRs, `--auto` merges automatically
-# once that review completes.
+# Trust: `pull_request_target` never checks out or executes PR code. It admits
+# only same-repository Dependabot PRs, reads Dependabot metadata from GitHub's
+# API, and calls `gh pr merge --auto`. `.github/` paths are excluded from the
+# review exemption in `review_contract.py`, so workflow changes still require
+# an owner-requested Codex review and cannot forge `review-gate`. For
+# `github-actions` PRs, `--auto` merges automatically once that review
+# completes.
 
 on:
   pull_request_target:  # zizmor: ignore[dangerous-triggers]
@@ -19,11 +19,18 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: dependabot-auto-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   dependabot-auto-merge:
     runs-on: ubuntu-slim
     timeout-minutes: 5
-    if: github.event.pull_request.user.id == '49699333' && github.event.pull_request.user.login == 'dependabot[bot]'
+    if: >-
+      github.event.pull_request.user.id == 49699333
+      && github.event.pull_request.user.login == 'dependabot[bot]'
+      && github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       contents: write
       pull-requests: write
@@ -38,8 +45,7 @@ jobs:
         if: >-
           (steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
            steps.metadata.outputs.update-type == 'version-update:semver-minor') &&
-          steps.metadata.outputs.package-ecosystem != 'docker-compose' &&
-          steps.metadata.outputs.package-ecosystem != 'opentofu'
+          steps.metadata.outputs.package-ecosystem == 'github-actions'
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

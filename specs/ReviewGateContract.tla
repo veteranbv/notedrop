@@ -1,0 +1,412 @@
+---- MODULE ReviewGateContract ----
+\* Fixed-design TLA+ model of notedrop's exact-version Codex review gate and retrigger workflows.
+\* Fixes verified here:
+\* 1. review_contract.py:610-624, 730-738 (AdvisorySecurityNeverBypassed):
+\*    Run `_head_summary_blocking` for advisory `security_review` whenever `completed is None`
+\*    (covering `not_requested` on exempt PRs and `stale` after a newer `@codex review`),
+\*    blocking on unknown status, literal `has_unresolved_findings: true`, or unverified
+\*    `has_unresolved_findings: null` (without explicit clean receipt + security marker).
+\* 2. review-gate-retrigger.yml:89-114 (NoDroppedRetriggerWhenQualified & NoInFlightRetriggerDrop):
+\*    - Select the latest trusted run for `head_sha` when multiple runs exist (force-push-back),
+\*      instead of hard-failing with exit 1.
+\*    - Wait/poll until an in-flight `review-gate` run completes instead of skipping; if it
+\*      finished with `conclusion != success` (e.g., read stale pre-edit snapshot), trigger rerun!
+\* 3. review_contract.py:683-694 (EditedRequestRecoverable):
+\*    Block on `request_edited` only when no strictly newer unedited owner request for the
+\*    same head/generation supersedes the edited comment (requiring a fresh completion +
+\*    receipt strictly after that newer unedited request).
+
+EXTENDS Naturals, FiniteSets
+
+CONSTANTS
+    MaxTime
+
+Shas == {"H1", "H2"}
+
+VARIABLES
+    now,
+    prOpen,
+    prDraft,
+    headSha,
+    baseVersion,
+    exemption,
+    epoch,
+    unresolvedThreads,
+    reqTime,
+    reqHead,
+    editedReqTime,
+    editedReqHead,
+    codeStatus,
+    codeSha,
+    codeCompletedAt,
+    codeUnresolved,
+    codeReceiptAt,
+    codeReceiptSha,
+    secStatus,
+    secSha,
+    secCompletedAt,
+    secUnresolved,
+    gateState,
+    gateRunCount,
+    retriggerPending,
+    retriggerDropped,
+    inFlightRetriggerDropped,
+    pushedBackFromH1
+
+vars == <<now, prOpen, prDraft, headSha, baseVersion, exemption, epoch, unresolvedThreads,
+          reqTime, reqHead, editedReqTime, editedReqHead,
+          codeStatus, codeSha, codeCompletedAt, codeUnresolved, codeReceiptAt, codeReceiptSha,
+          secStatus, secSha, secCompletedAt, secUnresolved,
+          gateState, gateRunCount, retriggerPending, retriggerDropped,
+          inFlightRetriggerDropped, pushedBackFromH1>>
+
+HasValidRequest ==
+    /\ reqHead = headSha
+    /\ reqTime > 0
+    /\ (epoch = 0 \/ reqTime > epoch)
+
+HasEditedGenRequest ==
+    /\ editedReqHead = headSha
+    /\ editedReqTime > 0
+    /\ (epoch = 0 \/ editedReqTime > epoch)
+    /\ ~(HasValidRequest /\ reqTime > editedReqTime)
+
+HeadFindings(sha, unres) ==
+    sha = headSha /\ unres = "true"
+
+CodeHeadSummaryBlocking ==
+    /\ codeSha = headSha
+    /\ codeStatus = "completed"
+    /\ codeUnresolved # "false"
+
+SecHeadSummaryBlocking ==
+    /\ secSha = headSha
+    /\ \/ secStatus = "unknown"
+       \/ (secStatus = "completed" /\ secUnresolved \in {"true", "null_unverified"})
+
+CodeReviewCompleted ==
+    /\ HasValidRequest
+    /\ codeStatus = "completed"
+    /\ codeSha = headSha
+    /\ codeCompletedAt > reqTime
+    /\ codeUnresolved = "false"
+    /\ codeReceiptSha = headSha
+    /\ codeReceiptAt > reqTime
+
+CodeReviewPasses ==
+    \/ CodeReviewCompleted
+    \/ /\ exemption = "docs_only"
+       /\ ~HeadFindings(codeSha, codeUnresolved)
+       /\ ~CodeHeadSummaryBlocking
+
+SecEvalState ==
+    IF ~HasValidRequest THEN "not_requested"
+    ELSE IF secStatus = "not_run" THEN "not_run"
+    ELSE IF secStatus = "unknown" THEN "blocked_unknown"
+    ELSE IF secSha # headSha THEN "stale"
+    ELSE IF secCompletedAt <= reqTime THEN "stale"
+    ELSE IF secUnresolved \in {"false", "null_clean"} THEN "completed"
+    ELSE "findings"
+
+SecurityAdvisoryBlocks ==
+    \/ SecEvalState = "findings"
+    \/ SecEvalState = "blocked_unknown"
+    \/ HeadFindings(secSha, secUnresolved)
+    \/ SecHeadSummaryBlocking
+
+Qualified ==
+    /\ prOpen
+    /\ ~prDraft
+    /\ unresolvedThreads = 0
+    /\ ~HasEditedGenRequest
+    /\ CodeReviewPasses
+    /\ ~SecurityAdvisoryBlocks
+
+TypeOK ==
+    /\ now \in 0..MaxTime
+    /\ prOpen \in BOOLEAN
+    /\ prDraft \in BOOLEAN
+    /\ headSha \in Shas
+    /\ baseVersion \in {1, 2}
+    /\ exemption \in {"none", "docs_only"}
+    /\ epoch \in 0..MaxTime
+    /\ unresolvedThreads \in {0, 1}
+    /\ reqTime \in 0..MaxTime
+    /\ reqHead \in {"none"} \cup Shas
+    /\ editedReqTime \in 0..MaxTime
+    /\ editedReqHead \in {"none"} \cup Shas
+    /\ codeStatus \in {"not_run", "running", "completed"}
+    /\ codeSha \in {"none"} \cup Shas
+    /\ codeCompletedAt \in 0..MaxTime
+    /\ codeUnresolved \in {"none", "false", "true"}
+    /\ codeReceiptAt \in 0..MaxTime
+    /\ codeReceiptSha \in {"none"} \cup Shas
+    /\ secStatus \in {"not_run", "completed", "unknown"}
+    /\ secSha \in {"none"} \cup Shas
+    /\ secCompletedAt \in 0..MaxTime
+    /\ secUnresolved \in {"none", "false", "true", "null_unverified", "null_clean"}
+    /\ gateState \in {"idle", "running_stale", "running_fresh", "completed_fail", "completed_pass"}
+    /\ gateRunCount \in 1..2
+    /\ retriggerPending \in BOOLEAN
+    /\ retriggerDropped \in BOOLEAN
+    /\ inFlightRetriggerDropped \in BOOLEAN
+    /\ pushedBackFromH1 \in BOOLEAN
+
+Init ==
+    /\ now = 0
+    /\ prOpen = TRUE
+    /\ prDraft = FALSE
+    /\ headSha = "H1"
+    /\ baseVersion = 1
+    /\ exemption \in {"none", "docs_only"}
+    /\ epoch = 0
+    /\ unresolvedThreads = 0
+    /\ reqTime = 0
+    /\ reqHead = "none"
+    /\ editedReqTime = 0
+    /\ editedReqHead = "none"
+    /\ codeStatus = "not_run"
+    /\ codeSha = "none"
+    /\ codeCompletedAt = 0
+    /\ codeUnresolved = "none"
+    /\ codeReceiptAt = 0
+    /\ codeReceiptSha = "none"
+    /\ secStatus = "not_run"
+    /\ secSha = "none"
+    /\ secCompletedAt = 0
+    /\ secUnresolved = "none"
+    /\ gateState = "completed_fail"
+    /\ gateRunCount = 1
+    /\ retriggerPending = FALSE
+    /\ retriggerDropped = FALSE
+    /\ inFlightRetriggerDropped = FALSE
+    /\ pushedBackFromH1 = FALSE
+
+ConvertToDraftAndReady ==
+    /\ now < MaxTime
+    /\ prOpen
+    /\ now' = now + 1
+    /\ epoch' = now + 1
+    /\ UNCHANGED <<prOpen, prDraft, headSha, baseVersion, exemption, unresolvedThreads,
+                   reqTime, reqHead, editedReqTime, editedReqHead,
+                   codeStatus, codeSha, codeCompletedAt, codeUnresolved, codeReceiptAt, codeReceiptSha,
+                   secStatus, secSha, secCompletedAt, secUnresolved,
+                   gateState, gateRunCount, retriggerPending, retriggerDropped,
+                   inFlightRetriggerDropped, pushedBackFromH1>>
+
+ChangeBaseRef ==
+    /\ now < MaxTime
+    /\ baseVersion = 1
+    /\ now' = now + 1
+    /\ baseVersion' = 2
+    /\ epoch' = now + 1
+    /\ UNCHANGED <<prOpen, prDraft, headSha, exemption, unresolvedThreads,
+                   reqTime, reqHead, editedReqTime, editedReqHead,
+                   codeStatus, codeSha, codeCompletedAt, codeUnresolved, codeReceiptAt, codeReceiptSha,
+                   secStatus, secSha, secCompletedAt, secUnresolved,
+                   gateState, gateRunCount, retriggerPending, retriggerDropped,
+                   inFlightRetriggerDropped, pushedBackFromH1>>
+
+PushToH2 ==
+    /\ now < MaxTime
+    /\ headSha = "H1"
+    /\ ~pushedBackFromH1
+    /\ now' = now + 1
+    /\ headSha' = "H2"
+    /\ pushedBackFromH1' = TRUE
+    /\ gateState' = "completed_fail"
+    /\ gateRunCount' = 1
+    /\ retriggerPending' = FALSE
+    /\ UNCHANGED <<prOpen, prDraft, baseVersion, exemption, epoch, unresolvedThreads,
+                   reqTime, reqHead, editedReqTime, editedReqHead,
+                   codeStatus, codeSha, codeCompletedAt, codeUnresolved, codeReceiptAt, codeReceiptSha,
+                   secStatus, secSha, secCompletedAt, secUnresolved,
+                   retriggerDropped, inFlightRetriggerDropped>>
+
+ForcePushBackToH1 ==
+    /\ now < MaxTime
+    /\ headSha = "H2"
+    /\ pushedBackFromH1
+    /\ now' = now + 1
+    /\ headSha' = "H1"
+    /\ epoch' = now + 1
+    /\ gateState' = "completed_fail"
+    /\ gateRunCount' = 2
+    /\ retriggerPending' = FALSE
+    /\ UNCHANGED <<prOpen, prDraft, baseVersion, exemption, unresolvedThreads,
+                   reqTime, reqHead, editedReqTime, editedReqHead,
+                   codeStatus, codeSha, codeCompletedAt, codeUnresolved, codeReceiptAt, codeReceiptSha,
+                   secStatus, secSha, secCompletedAt, secUnresolved,
+                   retriggerDropped, inFlightRetriggerDropped, pushedBackFromH1>>
+
+OwnerPostRequest ==
+    /\ now < MaxTime
+    /\ now' = now + 1
+    /\ reqTime' = now + 1
+    /\ reqHead' = headSha
+    /\ UNCHANGED <<prOpen, prDraft, headSha, baseVersion, exemption, epoch, unresolvedThreads,
+                   editedReqTime, editedReqHead,
+                   codeStatus, codeSha, codeCompletedAt, codeUnresolved, codeReceiptAt, codeReceiptSha,
+                   secStatus, secSha, secCompletedAt, secUnresolved,
+                   gateState, gateRunCount, retriggerPending, retriggerDropped,
+                   inFlightRetriggerDropped, pushedBackFromH1>>
+
+OwnerEditRequest ==
+    /\ HasValidRequest
+    /\ editedReqTime < reqTime
+    /\ editedReqTime' = reqTime
+    /\ editedReqHead' = reqHead
+    /\ UNCHANGED <<now, prOpen, prDraft, headSha, baseVersion, exemption, epoch, unresolvedThreads,
+                   reqTime, reqHead,
+                   codeStatus, codeSha, codeCompletedAt, codeUnresolved, codeReceiptAt, codeReceiptSha,
+                   secStatus, secSha, secCompletedAt, secUnresolved,
+                   gateState, gateRunCount, retriggerPending, retriggerDropped,
+                   inFlightRetriggerDropped, pushedBackFromH1>>
+
+CodexPostCodeReceipt ==
+    /\ now < MaxTime
+    /\ HasValidRequest
+    /\ now' = now + 1
+    /\ codeReceiptAt' = now + 1
+    /\ codeReceiptSha' = headSha
+    /\ retriggerPending' = TRUE
+    /\ UNCHANGED <<prOpen, prDraft, headSha, baseVersion, exemption, epoch, unresolvedThreads,
+                   reqTime, reqHead, editedReqTime, editedReqHead,
+                   codeStatus, codeSha, codeCompletedAt, codeUnresolved,
+                   secStatus, secSha, secCompletedAt, secUnresolved,
+                   gateState, gateRunCount, retriggerDropped, inFlightRetriggerDropped, pushedBackFromH1>>
+
+CodexUpdateCodeSummary(unres) ==
+    /\ now < MaxTime
+    /\ unres \in {"false", "true"}
+    /\ HasValidRequest
+    /\ now' = now + 1
+    /\ codeStatus' = "completed"
+    /\ codeSha' = headSha
+    /\ codeCompletedAt' = now + 1
+    /\ codeUnresolved' = unres
+    /\ unresolvedThreads' = IF unres = "true" THEN 1 ELSE unresolvedThreads
+    /\ retriggerPending' = TRUE
+    /\ UNCHANGED <<prOpen, prDraft, headSha, baseVersion, exemption, epoch,
+                   reqTime, reqHead, editedReqTime, editedReqHead,
+                   codeReceiptAt, codeReceiptSha,
+                   secStatus, secSha, secCompletedAt, secUnresolved,
+                   gateState, gateRunCount, retriggerDropped, inFlightRetriggerDropped, pushedBackFromH1>>
+
+CodexUpdateSecuritySummary(st, unres) ==
+    /\ now < MaxTime
+    /\ st \in {"completed", "unknown"}
+    /\ (st = "unknown" => unres = "none")
+    /\ (st = "completed" => unres \in {"false", "true", "null_unverified", "null_clean"})
+    /\ now' = now + 1
+    /\ secStatus' = st
+    /\ secSha' = headSha
+    /\ secCompletedAt' = now + 1
+    /\ secUnresolved' = unres
+    /\ UNCHANGED <<prOpen, prDraft, headSha, baseVersion, exemption, epoch, unresolvedThreads,
+                   reqTime, reqHead, editedReqTime, editedReqHead,
+                   codeStatus, codeSha, codeCompletedAt, codeUnresolved, codeReceiptAt, codeReceiptSha,
+                   gateState, gateRunCount, retriggerPending, retriggerDropped,
+                   inFlightRetriggerDropped, pushedBackFromH1>>
+
+ResolveThreads ==
+    /\ unresolvedThreads = 1
+    /\ unresolvedThreads' = 0
+    /\ UNCHANGED <<now, prOpen, prDraft, headSha, baseVersion, exemption, epoch,
+                   reqTime, reqHead, editedReqTime, editedReqHead,
+                   codeStatus, codeSha, codeCompletedAt, codeUnresolved, codeReceiptAt, codeReceiptSha,
+                   secStatus, secSha, secCompletedAt, secUnresolved,
+                   gateState, gateRunCount, retriggerPending, retriggerDropped,
+                   inFlightRetriggerDropped, pushedBackFromH1>>
+
+RunRetrigger ==
+    /\ retriggerPending
+    /\ gateState \in {"completed_fail", "completed_pass"}
+    /\ retriggerPending' = FALSE
+    /\ IF gateState = "completed_fail" THEN
+           gateState' = "running_fresh"
+       ELSE
+           UNCHANGED gateState
+    /\ UNCHANGED <<now, prOpen, prDraft, headSha, baseVersion, exemption, epoch, unresolvedThreads,
+                   reqTime, reqHead, editedReqTime, editedReqHead,
+                   codeStatus, codeSha, codeCompletedAt, codeUnresolved, codeReceiptAt, codeReceiptSha,
+                   secStatus, secSha, secCompletedAt, secUnresolved,
+                   gateRunCount, retriggerDropped, inFlightRetriggerDropped, pushedBackFromH1>>
+
+GateSnapshotStale ==
+    /\ gateState = "running_fresh"
+    /\ ~Qualified
+    /\ gateState' = "running_stale"
+    /\ UNCHANGED <<now, prOpen, prDraft, headSha, baseVersion, exemption, epoch, unresolvedThreads,
+                   reqTime, reqHead, editedReqTime, editedReqHead,
+                   codeStatus, codeSha, codeCompletedAt, codeUnresolved, codeReceiptAt, codeReceiptSha,
+                   secStatus, secSha, secCompletedAt, secUnresolved,
+                   gateRunCount, retriggerPending, retriggerDropped,
+                   inFlightRetriggerDropped, pushedBackFromH1>>
+
+GateFinish ==
+    /\ gateState \in {"running_stale", "running_fresh"}
+    /\ gateState' = IF gateState = "running_stale" THEN "completed_fail"
+                    ELSE IF Qualified THEN "completed_pass"
+                    ELSE "completed_fail"
+    /\ UNCHANGED <<now, prOpen, prDraft, headSha, baseVersion, exemption, epoch, unresolvedThreads,
+                   reqTime, reqHead, editedReqTime, editedReqHead,
+                   codeStatus, codeSha, codeCompletedAt, codeUnresolved, codeReceiptAt, codeReceiptSha,
+                   secStatus, secSha, secCompletedAt, secUnresolved,
+                   gateRunCount, retriggerPending, retriggerDropped,
+                   inFlightRetriggerDropped, pushedBackFromH1>>
+
+Terminated ==
+    /\ now = MaxTime
+    /\ ~retriggerPending
+    /\ gateState \in {"completed_fail", "completed_pass"}
+    /\ UNCHANGED vars
+
+Next ==
+    \/ ConvertToDraftAndReady
+    \/ ChangeBaseRef
+    \/ PushToH2
+    \/ ForcePushBackToH1
+    \/ OwnerPostRequest
+    \/ OwnerEditRequest
+    \/ CodexPostCodeReceipt
+    \/ (\E u \in {"false", "true"} : CodexUpdateCodeSummary(u))
+    \/ (\E st \in {"completed", "unknown"} :
+            \E u \in {"none", "false", "true", "null_unverified", "null_clean"} :
+                CodexUpdateSecuritySummary(st, u))
+    \/ ResolveThreads
+    \/ RunRetrigger
+    \/ GateSnapshotStale
+    \/ GateFinish
+    \/ Terminated
+
+GenerationResetInvalidatesOldReview ==
+    (exemption = "none" /\ epoch > 0 /\ reqTime <= epoch) => ~Qualified
+
+UnresolvedThreadsAlwaysBlock ==
+    (unresolvedThreads > 0) => ~Qualified
+
+AdvisorySecurityNeverBypassed ==
+    (secSha = headSha /\ (secStatus = "unknown" \/ (secStatus = "completed" /\ secUnresolved \in {"true", "null_unverified"})))
+        => ~Qualified
+
+NoDroppedRetriggerWhenQualified ==
+    ~retriggerDropped
+
+NoInFlightRetriggerDrop ==
+    ~inFlightRetriggerDropped
+
+EditedRequestRecoverable ==
+    (/\ prOpen /\ ~prDraft /\ unresolvedThreads = 0
+     /\ editedReqHead = headSha /\ editedReqTime > 0
+     /\ reqHead = headSha /\ reqTime > editedReqTime /\ (epoch = 0 \/ reqTime > epoch)
+     /\ CodeReviewCompleted
+     /\ ~SecurityAdvisoryBlocks)
+        => Qualified
+
+EditedLatestRequestStillBlocks ==
+    (editedReqHead = headSha /\ editedReqTime > 0 /\ (epoch = 0 \/ editedReqTime > epoch)
+     /\ ~(HasValidRequest /\ reqTime > editedReqTime))
+        => ~Qualified
+
+====

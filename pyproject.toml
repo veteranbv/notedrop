@@ -62,4 +62,35 @@ target-version = "py311"
 line-length = 100
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F", "I", "B"]
+select = [
+  "E4",
+  "E7",
+  "E9",
+  "W",
+  "F",
+  "I",
+  "B",
+  "C4",
+  "PIE",
+  "BLE",
+  "ISC",
+  "TID",
+  "A",
+  "FA",
+  "S",
+  "UP",
+  "SIM",
+  "RUF",
+  "DTZ",
+]
+ignore = [
+  "ISC001", # conflicts with ruff format
+  "UP036",  # intentional runtime Python < 3.11 guard in cli.py and bin/notedrop
+  "UP038",  # deprecated in newer Ruff; tuple isinstance stays clear
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*.py" = ["S101", "S603", "S607", "S311"]
+".github/scripts/test_*.py" = ["S101"]
+".github/scripts/review_qualification.py" = ["S603", "S607"]
+".github/scripts/check_tla.py" = ["S603"]

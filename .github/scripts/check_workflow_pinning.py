@@ -1,9 +1,12 @@
-"""Fail on unpinned workflow `uses:` references or untrusted `pull_request_target`.
+"""Fail on unpinned action `uses:` references or untrusted privileged triggers.
 
-External actions must name a full 40-character commit SHA. Only the trusted
-review gate may run on `pull_request_target`; this is the fallback where GitHub
-offers no Actions event policy for the repository. The check reads lines, not
-parsed YAML, so it is repository hygiene rather than a security boundary.
+External actions must name a full lowercase 40-character commit SHA, and
+`docker://` references must pin a `@sha256:<64-hex>` digest. Both workflow
+files (`.github/workflows/*.{yml,yaml}`) and local composite actions
+(`.github/actions/**/action.{yml,yaml}`) are scanned. Only explicitly listed
+workflows may run on `pull_request_target`, and `workflow_run` is disallowed.
+The check reads lines, not parsed YAML, so it is repository hygiene rather
+than a security boundary.
 """
 
 from __future__ import annotations
@@ -16,15 +19,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
-FULL_SHA_REF: Final = re.compile(r"^[0-9a-fA-F]{40}$")
+FULL_SHA_REF: Final = re.compile(r"^[0-9a-f]{40}$")
+DOCKER_DIGEST_REF: Final = re.compile(r"^sha256:[0-9a-f]{64}$")
 USES_KEY: Final = re.compile(r"(?:^|[-{,])\s*(?:uses|'uses'|\"uses\")\s*:\s*(.+)$")
 LOCAL_USES_PREFIXES: Final = ("./", "../")
-NON_GITHUB_ACTION_PREFIXES: Final = ("docker://",)
+DOCKER_USES_PREFIX: Final = "docker://"
 TRUSTED_GATE_WORKFLOW: Final = "review-gate-trusted.yml"
 TRUSTED_PRT_WORKFLOWS: Final = frozenset({TRUSTED_GATE_WORKFLOW, "dependabot-auto-merge.yml"})
 GATED_EVENT: Final = "pull_request_target"
+DISALLOWED_EVENT: Final = "workflow_run"
 TOP_LEVEL_ON: Final = re.compile(r"^(?:on|'on'|\"on\")\s*:(.*)$")
-GATED_EVENT_NAME: Final = re.compile(r"(?<![\w-])pull_request_target(?![\w-])")
+GATED_EVENT_NAME: Final = re.compile(r"(?<![\w-])(pull_request_target|workflow_run)(?![\w-])")
 COMMENT: Final = re.compile(r"(?:^|\s)#")
 
 
@@ -40,6 +45,12 @@ def workflow_files(workflows_dir: Path) -> list[Path]:
     return sorted([*workflows_dir.glob("*.yml"), *workflows_dir.glob("*.yaml")])
 
 
+def action_files(actions_dir: Path | None) -> list[Path]:
+    if actions_dir is None or not actions_dir.is_dir():
+        return []
+    return sorted([*actions_dir.rglob("action.yml"), *actions_dir.rglob("action.yaml")])
+
+
 def _uses_value(line: str) -> str | None:
     if line.lstrip().startswith("#"):
         return None
@@ -52,9 +63,9 @@ def _uses_value(line: str) -> str | None:
     return value
 
 
-def gated_event_lines(text: str) -> list[int]:
-    """Lines of the top-level `on:` key, inline or nested, that name the gated event."""
-    lines: list[int] = []
+def gated_events(text: str) -> list[tuple[int, str]]:
+    """(line, event) pairs inside the top-level `on:` key naming gated events."""
+    found: list[tuple[int, str]] = []
     in_on = False
     for number, line in enumerate(text.splitlines(), start=1):
         body = COMMENT.split(line, maxsplit=1)[0].rstrip()
@@ -68,53 +79,105 @@ def gated_event_lines(text: str) -> list[int]:
             body = match.group(1)
         elif not in_on:
             continue
-        if GATED_EVENT_NAME.search(body):
-            lines.append(number)
-    return lines
+        for event_match in GATED_EVENT_NAME.finditer(body):
+            found.append((number, event_match.group(1)))
+    return found
 
 
-def scan_workflows(workflows_dir: Path) -> list[Violation]:
+def gated_event_lines(text: str) -> list[int]:
+    """Lines of the top-level `on:` key, inline or nested, that name gated events."""
+    return [line for line, _ in gated_events(text)]
+
+
+def _scan_uses(path: Path, text: str) -> list[Violation]:
     violations: list[Violation] = []
-    for workflow_path in workflow_files(workflows_dir):
-        text = workflow_path.read_text(encoding="utf-8")
-        if workflow_path.name not in TRUSTED_PRT_WORKFLOWS:
-            violations.extend(
-                Violation(
-                    workflow_path,
-                    line,
-                    GATED_EVENT,
-                    f"only {', '.join(sorted(TRUSTED_PRT_WORKFLOWS))} may run on it",
-                )
-                for line in gated_event_lines(text)
-            )
-        for line_number, line in enumerate(text.splitlines(), start=1):
-            value = _uses_value(line)
-            if value is None or not value:
-                continue
-            if value.startswith(LOCAL_USES_PREFIXES + NON_GITHUB_ACTION_PREFIXES):
-                continue
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        value = _uses_value(line)
+        if value is None or not value:
+            continue
+        if value.startswith(LOCAL_USES_PREFIXES):
+            continue
+        if value.startswith(DOCKER_USES_PREFIX):
             if "@" not in value:
                 violations.append(
-                    Violation(workflow_path, line_number, value, "missing @<commit-sha> ref")
-                )
-                continue
-            if not FULL_SHA_REF.fullmatch(value.rsplit("@", 1)[1]):
-                violations.append(
                     Violation(
-                        workflow_path, line_number, value, "ref is not a 40-character commit SHA"
+                        path, line_number, value, "docker:// ref is missing @sha256:<64-hex> digest"
                     )
                 )
+            elif not DOCKER_DIGEST_REF.fullmatch(value.rsplit("@", 1)[1]):
+                violations.append(
+                    Violation(
+                        path,
+                        line_number,
+                        value,
+                        "docker:// ref is not pinned to a lowercase sha256 digest",
+                    )
+                )
+            continue
+        if "@" not in value:
+            violations.append(Violation(path, line_number, value, "missing @<commit-sha> ref"))
+            continue
+        if not FULL_SHA_REF.fullmatch(value.rsplit("@", 1)[1]):
+            violations.append(
+                Violation(
+                    path, line_number, value, "ref is not a lowercase 40-character commit SHA"
+                )
+            )
+    return violations
+
+
+def _resolve_actions_dir(workflows_dir: Path, actions_dir: Path | None) -> Path | None:
+    if actions_dir is not None:
+        return actions_dir
+    if workflows_dir.name == "workflows":
+        candidate = workflows_dir.parent / "actions"
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def scan_workflows(workflows_dir: Path, *, actions_dir: Path | None = None) -> list[Violation]:
+    violations: list[Violation] = []
+    allowed_prt = ", ".join(sorted(TRUSTED_PRT_WORKFLOWS))
+    for workflow_path in workflow_files(workflows_dir):
+        text = workflow_path.read_text(encoding="utf-8")
+        for line, event in gated_events(text):
+            if event == DISALLOWED_EVENT:
+                violations.append(
+                    Violation(
+                        workflow_path,
+                        line,
+                        event,
+                        f"{DISALLOWED_EVENT} is disallowed in repository workflows",
+                    )
+                )
+            elif workflow_path.name not in TRUSTED_PRT_WORKFLOWS:
+                violations.append(
+                    Violation(
+                        workflow_path,
+                        line,
+                        event,
+                        f"only {allowed_prt} may run on it",
+                    )
+                )
+        violations.extend(_scan_uses(workflow_path, text))
+    resolved_actions = _resolve_actions_dir(workflows_dir, actions_dir)
+    for action_path in action_files(resolved_actions):
+        violations.extend(_scan_uses(action_path, action_path.read_text(encoding="utf-8")))
     return violations
 
 
 def format_violations(violations: Sequence[Violation]) -> str:
+    allowed_prt = ", ".join(sorted(TRUSTED_PRT_WORKFLOWS))
     lines = ["GitHub Actions workflow policy violations found:"]
     lines.extend(f"- {item.path}:{item.line}: {item.value} ({item.reason})" for item in violations)
     lines.extend(
         (
             "",
-            "Use a full 40-character commit SHA for external actions.",
-            f"Only {TRUSTED_GATE_WORKFLOW} may be triggered by {GATED_EVENT}.",
+            "Use a full lowercase 40-character commit SHA for external actions, "
+            "and a @sha256:<64-hex> digest for docker:// references.",
+            f"Only {allowed_prt} may be triggered by {GATED_EVENT}; "
+            f"{DISALLOWED_EVENT} is disallowed.",
         )
     )
     return "\n".join(lines)
@@ -131,8 +194,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if violations:
         print(format_violations(violations), file=sys.stderr)
         return 1
-    count = len(workflow_files(args.workflows_dir))
-    print(f"workflow action pinning and {GATED_EVENT} use OK: {count} file(s)")
+    wf_count = len(workflow_files(args.workflows_dir))
+    act_count = len(action_files(_resolve_actions_dir(args.workflows_dir, None)))
+    print(
+        f"workflow action pinning and trigger policy OK: "
+        f"{wf_count} workflow file(s), {act_count} action file(s)"
+    )
     return 0
 
 
