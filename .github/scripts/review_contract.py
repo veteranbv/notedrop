@@ -769,8 +769,10 @@ def evaluate(snapshot: Snapshot) -> Verdict:
             comment["edited"]
             and (
                 epoch is None
-                or (created is not None and created > epoch)
-                or (edited_at is not None and edited_at > epoch)
+                or created is None
+                or created >= epoch
+                or edited_at is None
+                or edited_at >= epoch
             )
             and comment["author"] == snapshot["owner"]
             and req_kinds

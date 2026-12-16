@@ -469,6 +469,49 @@ class ReviewContractSmokeTest(unittest.TestCase):
         )
         self.assert_blocked(newer_edited, "request_edited")
 
+        # When a lifecycle epoch exists, an edited request with missing, unparseable,
+        # or epoch-equal timestamps must fail closed; explicit pre-epoch edits qualify.
+        for created_at, edited_at in (
+            ("2026-10-27T04:00:00Z", "2026-10-27T05:00:00Z"),
+            ("2026-10-27T04:00:00Z", None),
+            ("invalid-timestamp", "2026-10-27T04:05:00Z"),
+        ):
+            with self.subTest(created_at=created_at, edited_at=edited_at):
+                snap = _exempt_docs_snapshot()
+                snap["lifecycle_events"] = [
+                    {"type": "ReopenedEvent", "created_at": "2026-10-27T05:00:00Z"}
+                ]
+                item: dict = {
+                    "id": 1007,
+                    "author": snap["owner"],
+                    "author_type": "User",
+                    "created_at": created_at,
+                    "edited": True,
+                    "body": f"@codex review {snap['head_sha']}",
+                }
+                if edited_at is not None:
+                    item["last_edited_at"] = edited_at
+                snap["comments"].append(item)
+                self.assert_blocked(snap, "request_edited")
+
+        pre_epoch_ok = _exempt_docs_snapshot()
+        pre_epoch_ok["lifecycle_events"] = [
+            {"type": "ReopenedEvent", "created_at": "2026-10-27T05:00:00Z"}
+        ]
+        pre_epoch_ok["comments"].append(
+            {
+                "id": 1008,
+                "author": pre_epoch_ok["owner"],
+                "author_type": "User",
+                "created_at": "2026-10-27T04:00:00Z",
+                "last_edited_at": "2026-10-27T04:05:00Z",
+                "edited": True,
+                "body": f"@codex review {pre_epoch_ok['head_sha']}",
+            }
+        )
+        verdict = rc.evaluate(pre_epoch_ok)
+        self.assertTrue(verdict.qualified, verdict.reasons)
+
     def test_pre_epoch_clean_security_receipt_does_not_certify_post_epoch_null_findings(
         self,
     ) -> None:
