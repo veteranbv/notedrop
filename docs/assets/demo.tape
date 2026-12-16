@@ -18,9 +18,9 @@ Set TypingSpeed 18ms
 Set Theme { "name": "notedrop", "black": "#07130F", "red": "#FF6B6B", "green": "#57F2A0", "yellow": "#FFE082", "blue": "#64D2FF", "magenta": "#C792EA", "cyan": "#7CE8D0", "white": "#D7FFE8", "brightBlack": "#3F6B5A", "brightRed": "#FF8A8A", "brightGreen": "#89F7BD", "brightYellow": "#FFECB3", "brightBlue": "#9AE4FF", "brightMagenta": "#DEC0F5", "brightCyan": "#A8F5E3", "brightWhite": "#F2FFF8", "background": "#07130F", "foreground": "#D7FFE8", "selection": "#153A2D", "cursor": "#57F2A0" }
 
 Hide
-Type "rm -rf /tmp/nd-demo && mkdir -p /tmp/nd-demo/work && cd /tmp/nd-demo/work"
+Type `DEMO_DIR=$(mktemp -d) && mkdir -p "$DEMO_DIR/work" && cd "$DEMO_DIR/work"`
 Enter
-Type "export NOTEDROP_HOME=/tmp/nd-demo/home NOTEDROP_STATE_HOME=/tmp/nd-demo/state"
+Type `export NOTEDROP_HOME="$DEMO_DIR/home" NOTEDROP_STATE_HOME="$DEMO_DIR/state"`
 Enter
 Type "printf '%s\n' '--- a/client.py' '+++ b/client.py' '@@ -12,1 +12,2 @@' '-delay = 2 ** attempt' '+delay = min(30, 2 ** attempt) + jitter()' > retry.diff"
 Enter
@@ -80,5 +80,5 @@ Enter
 Sleep 3.4s
 
 Hide
-Type "rm -rf /tmp/nd-demo"
+Type `rm -rf "$DEMO_DIR"`
 Enter
