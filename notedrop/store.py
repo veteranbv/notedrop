@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -14,14 +15,17 @@ from pathlib import Path
 
 from .fs import (
     Error,
+    canonical_path,
     component,
     dir_fingerprint,
     directory,
     json_bytes,
+    paths_overlap,
     publish,
     read_bytes,
     read_json,
     read_regular_file,
+    touch_exclusive,
 )
 from .instructions import AGENT_GUIDE
 
@@ -34,12 +38,16 @@ ARTIFACT_LIMIT = 5 * 1024 * 1024
 KEY_LIMIT = 128
 BRIEF_DEFAULT_BYTES = 16384
 BRIEF_MIN_BYTES = 512
+MAX_TIMESTAMP_MS = 253402300799999
+SESSION_DOC_LIMIT = 512 * 1024
+REGEX_PATTERN_LIMIT = 512
 
 SLUG = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?\Z")
 ALIAS = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
 SESSION = re.compile(r"\d{8}-\d{4}-[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?-[0-9a-f]{8}\Z")
 ID = re.compile(r"[0-9a-f]{32}\Z")
 ARTIFACT_NAME = re.compile(r"[0-9a-f]{16}-[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+SINGLE_LINE_FORBIDDEN = re.compile(r"[\n\r\x00\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
 
 KINDS = ("note", "question", "handoff", "decision", "blocker", "closeout")
 KIND_SET = frozenset(KINDS)
@@ -48,6 +56,41 @@ HIGHLIGHT_KINDS = frozenset({"decision", "handoff", "closeout"})
 
 FIELDS_V1 = {"v", "id", "session", "ts", "from", "to", "thread", "in_reply_to", "body"}
 FIELDS_V2 = FIELDS_V1 | {"kind", "subject", "refs"}
+
+
+def _current_timestamp_ms() -> int:
+    now = time.time_ns() // 1_000_000
+    if not 0 <= now <= MAX_TIMESTAMP_MS:
+        raise Error("System clock must be in the years 1970-9999")
+    return now
+
+
+def _safe_control_text(value: str) -> str:
+    """Escape control and invisible characters while preserving ordinary text and newlines."""
+    out = []
+    for ch in value:
+        code = ord(ch)
+        if ch in "\n\t" or (
+            ch.isprintable() and not (0xFE00 <= code <= 0xFE0F or 0xE0100 <= code <= 0xE01EF)
+        ):
+            out.append(ch)
+        else:
+            out.append(ascii(ch)[1:-1])
+    return "".join(out)
+
+
+def _format_session_goal(goal: str) -> str:
+    if not goal.strip():
+        return "(Not supplied.)"
+    normalized = goal.replace("\r\n", "\n").replace("\r", "\n")
+    sanitized = _safe_control_text(normalized)
+    return "\n".join("    " + line for line in sanitized.split("\n"))
+
+
+def _same_record_except_ts(first: dict, second: dict) -> bool:
+    if first["v"] != second["v"]:
+        return False
+    return all(first[k] == second[k] for k in first if k != "ts")
 
 
 def message_recipients(message) -> list[str]:
@@ -76,7 +119,7 @@ def uuid7_hex(ts_ms: int | None = None) -> str:
     """Generate a 32-char lowercase hex RFC 9562 UUIDv7 with per-ms monotonic ordering."""
     global _UUID7_LAST_TS, _UUID7_LAST_SEQ
     if ts_ms is None:
-        ts_ms = time.time_ns() // 1_000_000
+        ts_ms = _current_timestamp_ms()
     with _UUID7_LOCK:
         if ts_ms > _UUID7_LAST_TS:
             _UUID7_LAST_TS = ts_ms
@@ -141,8 +184,8 @@ def subject_text(value):
         return None
     if not isinstance(value, str):
         raise Error("Subject must be text or null")
-    if "\n" in value or "\r" in value:
-        raise Error("Subject must be a single line")
+    if SINGLE_LINE_FORBIDDEN.search(value):
+        raise Error("Subject must be a single line without null bytes")
     try:
         size = len(value.encode("utf-8"))
     except UnicodeError as exc:
@@ -163,8 +206,8 @@ def refs_list(value):
     for item in value:
         if not isinstance(item, str):
             raise Error("Each ref must be text")
-        if "\n" in item or "\r" in item:
-            raise Error("Each ref must be a single line")
+        if SINGLE_LINE_FORBIDDEN.search(item):
+            raise Error("Each ref must be a single line without null bytes")
         try:
             size = len(item.encode("utf-8"))
         except UnicodeError as exc:
@@ -192,7 +235,7 @@ def idempotency_key(value):
         return None
     if not isinstance(value, str):
         raise Error("Idempotency key must be text")
-    if "\n" in value or "\r" in value or "\x00" in value:
+    if SINGLE_LINE_FORBIDDEN.search(value):
         raise Error("Idempotency key must be a single line without null bytes")
     try:
         size = len(value.encode("utf-8"))
@@ -204,7 +247,7 @@ def idempotency_key(value):
 
 
 def deterministic_key_id(session: str, sender: str, key: str) -> str:
-    payload = f"notedrop:v2:key\x00{session}\x00{sender}\x00{key}".encode("utf-8")
+    payload = f"notedrop:v2:key\x00{session}\x00{sender}\x00{key}".encode()
     return hashlib.sha256(payload).hexdigest()[:32]
 
 
@@ -224,7 +267,7 @@ def validate_message(message, session):
     checked(message["id"], ID, "message ID")
     if message["session"] != session:
         raise Error("Message belongs to another session")
-    if type(message["ts"]) is not int or not 0 <= message["ts"] <= 253402300799999:
+    if type(message["ts"]) is not int or not 0 <= message["ts"] <= MAX_TIMESTAMP_MS:
         raise Error("Timestamp must be Unix milliseconds in the years 1970-9999")
     alias(message["from"])
     if version == 1:
@@ -243,12 +286,16 @@ def validate_message(message, session):
     checked(message["thread"], ID, "thread ID")
     if message["in_reply_to"] is not None:
         checked(message["in_reply_to"], ID, "parent message ID")
+        if message["in_reply_to"] == message["id"]:
+            raise Error("Message cannot reply to itself")
     body_text(message["body"])
     return message
 
 
-def _sanitize_artifact_basename(name: str) -> str:
+def _sanitize_artifact_basename(name: str, *, lowercase: bool = True) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", name.strip()).lstrip("._-")
+    if lowercase:
+        cleaned = cleaned.lower()
     if not cleaned:
         cleaned = "artifact"
     return cleaned[:64]
@@ -275,6 +322,13 @@ def _prepare_artifact(source_path) -> tuple[str, str, bytes]:
     artifact_name = f"{digest[:16]}-{safe_name}"
     checked(artifact_name, ARTIFACT_NAME, "artifact name")
     return artifact_name, digest, data
+
+
+def _legacy_artifact_name(source_path, digest: str) -> str:
+    safe_name = _sanitize_artifact_basename(Path(source_path).name, lowercase=False)
+    artifact_name = f"{digest[:16]}-{safe_name}"
+    checked(artifact_name, ARTIFACT_NAME, "artifact name")
+    return artifact_name
 
 
 def _brief_item(message: dict) -> dict:
@@ -351,6 +405,15 @@ def _fit_single_item(payload: dict, key: str, original: dict, max_bytes: int) ->
     final_item = dict(original)
     _trim_body(final_item, lo)
     payload[key] = [final_item]
+    # Guard against non-monotonic JSON escaping around the limit=32 ellipsis boundary.
+    while lo > 0 and _json_size(payload) > max_bytes:
+        lo -= 1
+        final_item = dict(original)
+        _trim_body(final_item, lo)
+        payload[key] = [final_item]
+    if _json_size(payload) > max_bytes:
+        payload[key] = []
+        return False
     return True
 
 
@@ -370,9 +433,10 @@ def _fit_brief_json(payload: dict, max_bytes: int) -> None:
             if changed and _json_size(payload) <= max_bytes:
                 return
 
-    _shrink_list(payload, "threads", max_bytes, keep_end=False)
-    if _json_size(payload) <= max_bytes:
-        return
+    for key in ("artifacts", "peers", "threads"):
+        _shrink_list(payload, key, max_bytes, keep_end=False)
+        if _json_size(payload) <= max_bytes:
+            return
 
     for key in ("recent_highlights", "open_questions", "unread"):
         items = payload[key]
@@ -383,14 +447,6 @@ def _fit_brief_json(payload: dict, max_bytes: int) -> None:
             _fit_single_item(payload, key, saved[-1], max_bytes)
         if _json_size(payload) <= max_bytes:
             return
-
-    _shrink_list(payload, "artifacts", max_bytes, keep_end=False)
-    if _json_size(payload) <= max_bytes:
-        return
-
-    _shrink_list(payload, "peers", max_bytes, keep_end=False)
-    if _json_size(payload) <= max_bytes:
-        return
 
     orig_goal = payload["goal"]
     lo, hi = 0, len(orig_goal.encode("utf-8"))
@@ -408,15 +464,22 @@ def _fit_brief_json(payload: dict, max_bytes: int) -> None:
 class Snapshot:
     messages: list[dict] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    conflicts: frozenset[str] = frozenset()
+    _warning_files: dict[str, frozenset[str]] = field(
+        default_factory=dict, repr=False, compare=False
+    )
+    _file_entries: frozenset[tuple[str, int, int, int, int, int]] | None = field(
+        default=None, repr=False, compare=False
+    )
 
 
 class Store:
     def __init__(self, home, state_home):
         if os.name != "posix":
             raise Error("notedrop requires macOS or Linux POSIX file operations")
-        self.home = Path(home).expanduser().resolve()
-        self.state_home = Path(state_home).expanduser().resolve()
-        if self.state_home.is_relative_to(self.home):
+        self.home = canonical_path(home)
+        self.state_home = canonical_path(state_home)
+        if paths_overlap(self.state_home, self.home):
             raise Error("NOTEDROP_STATE_HOME must be outside NOTEDROP_HOME and outside sync")
         self.root_id = hashlib.sha256(os.fsencode(self.home)).hexdigest()
 
@@ -434,19 +497,22 @@ class Store:
             raise Error("Session goal is not valid UTF-8") from exc
         if goal_size > BODY_LIMIT:
             raise Error("Goal must be text of at most 65536 UTF-8 bytes")
+        created = _current_timestamp_ms()
         with directory(self.home, "sessions", create=True) as sessions_fd:
             for _ in range(10):
-                name = f"{datetime.now():%Y%m%d-%H%M}-{slug}-{secrets.token_hex(4)}"
+                name = f"{datetime.now().astimezone():%Y%m%d-%H%M}-{slug}-{secrets.token_hex(4)}"
                 try:
                     os.mkdir(name, 0o700, dir_fd=sessions_fd)
+                    os.fsync(sessions_fd)
                     break
                 except FileExistsError:
                     continue
             else:
                 raise Error("Could not allocate a unique session name; retry")
-        record = {"v": 1, "name": name, "created": time.time_ns() // 1_000_000, "goal": goal}
+        record = {"v": 1, "name": name, "created": created, "goal": goal}
+        goal_block = _format_session_goal(goal)
         summary = (
-            f"# {name}\n\n## Goal\n\n{goal or '(Not supplied.)'}\n\n"
+            f"# {name}\n\n## Goal\n\n{goal_block}\n\n"
             "## Expected deliverable\n\n(Not supplied. Clarify in a message.)\n\n"
             "## Success criteria\n\n(Not supplied. Clarify in a message.)\n\n"
             "## Participation\n\nRead AGENTS.md and choose a distinct alias. "
@@ -454,6 +520,7 @@ class Store:
         )
         with directory(self.home, "sessions", name) as fd:
             os.mkdir("messages", 0o700, dir_fd=fd)
+            os.fsync(fd)
             publish(fd, "SESSION.md", summary.encode("utf-8"))
             publish(fd, "AGENTS.md", AGENT_GUIDE.encode("utf-8"))
             # Metadata is published last. Sync may still deliver these out of order.
@@ -471,7 +538,7 @@ class Store:
             or record["v"] != 1
             or record["name"] != session
             or type(record["created"]) is not int
-            or not 0 <= record["created"] <= 253402300799999
+            or not 0 <= record["created"] <= MAX_TIMESTAMP_MS
             or not isinstance(record["goal"], str)
         ):
             raise Error(f"Invalid or unsupported session metadata: {session}")
@@ -493,7 +560,10 @@ class Store:
             if not SESSION.fullmatch(name):
                 continue
             try:
-                records.append(self.metadata(name))
+                record = self.metadata(name)
+                with directory(self.home, "sessions", name, "messages"):
+                    pass
+                records.append(record)
             except (Error, OSError) as exc:
                 warnings.append(f"{name}: {exc}")
         records.sort(key=lambda record: (record["created"], record["name"]))
@@ -501,24 +571,52 @@ class Store:
 
     def scan(self, session):
         self.metadata(session)
-        by_id, conflicts = {}, set()
+        by_id: dict[str, dict] = {}
+        files_by_id: dict[str, list[str]] = {}
+        conflicts: set[str] = set()
+        warning_files: dict[str, set[str]] = {}
+        file_entries: set[tuple[str, int, int, int, int, int]] = set()
         result = Snapshot()
         with directory(self.home, "sessions", session, "messages") as fd:
             for name in sorted(os.listdir(fd)):
                 if name.startswith(".") or not name.endswith(".json"):
                     continue
                 try:
+                    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    file_entries.add(
+                        (
+                            name,
+                            info.st_ino,
+                            info.st_mode,
+                            info.st_size,
+                            info.st_mtime_ns,
+                            info.st_ctime_ns,
+                        )
+                    )
                     message = validate_message(read_json(fd, name), session)
                 except (Error, OSError) as exc:
-                    result.warnings.append(f"{name!r}: {exc}")
+                    warning = f"{name!r}: {exc}"
+                    result.warnings.append(warning)
+                    warning_files.setdefault(warning, set()).add(name)
                     continue
                 message_id = message["id"]
-                if message_id in by_id and by_id[message_id] != message:
-                    conflicts.add(message_id)
+                files_by_id.setdefault(message_id, []).append(name)
+                existing = by_id.get(message_id)
+                if existing is not None:
+                    if _same_record_except_ts(existing, message):
+                        if message["ts"] < existing["ts"]:
+                            by_id[message_id] = message
+                    else:
+                        conflicts.add(message_id)
                 else:
                     by_id[message_id] = message
         for message_id in sorted(conflicts):
-            result.warnings.append(f"Conflicting contents for message {message_id}; excluded")
+            warning = f"Conflicting contents for message {message_id}; excluded"
+            result.warnings.append(warning)
+            warning_files.setdefault(warning, set()).update(files_by_id.get(message_id, ()))
+        result.conflicts = frozenset(conflicts)
+        result._warning_files = {w: frozenset(files) for w, files in warning_files.items()}
+        result._file_entries = frozenset(file_entries)
         result.messages = sorted(
             (m for key, m in by_id.items() if key not in conflicts),
             key=lambda m: (m["ts"], m["id"]),
@@ -526,6 +624,7 @@ class Store:
         return result
 
     def messages_fingerprint(self, session):
+        self.session_path(session)
         with directory(self.home, "sessions", session, "messages") as fd:
             return dir_fingerprint(fd, ".json")
 
@@ -534,19 +633,88 @@ class Store:
         return baseline, read()
 
     def _publish_artifact_bytes(self, session, artifact_name, digest, data):
+        actual_name = artifact_name
         with directory(self.home, "sessions", session, "artifacts", create=True) as fd:
             try:
                 publish(fd, artifact_name, data)
             except FileExistsError:
-                existing = read_bytes(fd, artifact_name, ARTIFACT_LIMIT)
+                entries = os.listdir(fd)
+                if artifact_name in entries:
+                    actual_name = artifact_name
+                else:
+                    matches = [entry for entry in entries if entry.lower() == artifact_name.lower()]
+                    if len(matches) == 1:
+                        actual_name = matches[0]
+                    else:
+                        raise Error(
+                            f"Conflicting case-variant artifact already exists for {artifact_name}"
+                        ) from None
+                existing = read_bytes(fd, actual_name, ARTIFACT_LIMIT)
                 if hashlib.sha256(existing).hexdigest() != digest:
-                    raise Error(f"Conflicting artifact already exists: {artifact_name}") from None
+                    raise Error(f"Conflicting artifact already exists: {actual_name}") from None
         return {
-            "name": artifact_name,
+            "name": actual_name,
             "sha256": digest,
             "bytes": len(data),
-            "ref": f"artifact:{artifact_name}",
+            "ref": f"artifact:{actual_name}",
         }
+
+    @staticmethod
+    def _precheck_artifacts_in_dir(art_fd, prepared_attachments):
+        entries = os.listdir(art_fd)
+        entry_set = set(entries)
+        by_lower: dict[str, list[str]] = {}
+        for entry in entries:
+            by_lower.setdefault(entry.lower(), []).append(entry)
+        resolved = []
+        for name, digest, data in prepared_attachments:
+            if name in entry_set:
+                try:
+                    existing = read_bytes(art_fd, name, ARTIFACT_LIMIT)
+                except FileNotFoundError:
+                    resolved.append((name, digest, data))
+                    continue
+                if hashlib.sha256(existing).hexdigest() != digest:
+                    raise Error(f"Conflicting artifact already exists: {name}")
+                resolved.append((name, digest, data))
+                continue
+            matches = by_lower.get(name.lower(), [])
+            if matches:
+                try:
+                    probe = os.stat(name, dir_fd=art_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    resolved.append((name, digest, data))
+                    continue
+                if len(matches) != 1:
+                    raise Error(f"Conflicting case-variant artifact already exists for {name}")
+                disk_name = matches[0]
+                try:
+                    disk_stat = os.stat(disk_name, dir_fd=art_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    resolved.append((name, digest, data))
+                    continue
+                if (probe.st_dev, probe.st_ino) == (disk_stat.st_dev, disk_stat.st_ino):
+                    try:
+                        existing = read_bytes(art_fd, disk_name, ARTIFACT_LIMIT)
+                    except FileNotFoundError:
+                        resolved.append((name, digest, data))
+                        continue
+                    if hashlib.sha256(existing).hexdigest() != digest:
+                        raise Error(f"Conflicting artifact already exists: {disk_name}")
+                    resolved.append((disk_name, digest, data))
+                    continue
+            resolved.append((name, digest, data))
+        return resolved
+
+    def _precheck_artifacts(self, session, prepared_attachments):
+        """Verify existing artifacts before writing any; resolve case-folded matches on disk."""
+        if not prepared_attachments:
+            return []
+        try:
+            with directory(self.home, "sessions", session, "artifacts") as art_fd:
+                return self._precheck_artifacts_in_dir(art_fd, prepared_attachments)
+        except FileNotFoundError:
+            return prepared_attachments
 
     def send_with_warnings(
         self,
@@ -586,19 +754,39 @@ class Store:
             attachment_paths = list(attachments)
         else:
             raise Error("Attachments must be a list of file paths")
-        if len(validated_refs) + len(attachment_paths) > REF_LIMIT_COUNT:
+        if len(attachment_paths) > REF_LIMIT_COUNT:
             raise Error(f"At most {REF_LIMIT_COUNT} refs are allowed per message")
 
-        prepared_attachments = [_prepare_artifact(path) for path in attachment_paths]
-        seen_artifacts: dict[str, str] = {}
-        for name, digest, _ in prepared_attachments:
-            prev = seen_artifacts.get(name)
-            if prev is not None and prev != digest:
-                raise Error(f"Conflicting attachment artifact name: {name}")
-            seen_artifacts[name] = digest
+        _current_timestamp_ms()
 
-        combined_refs = refs_list(
-            list(validated_refs) + [f"artifact:{name}" for name, _, _ in prepared_attachments]
+        prepared_attachments = [_prepare_artifact(path) for path in attachment_paths]
+        legacy_attachment_refs = [
+            f"artifact:{_legacy_artifact_name(path, digest)}"
+            for path, (_, digest, _) in zip(attachment_paths, prepared_attachments, strict=True)
+        ]
+        prepared_attachments = self._precheck_artifacts(session, prepared_attachments)
+        seen_artifacts: dict[str, str] = {}
+        unique_attachments: list[tuple[str, str, bytes]] = []
+        for name, digest, data in prepared_attachments:
+            prev = seen_artifacts.get(name)
+            if prev is not None:
+                if prev != digest:
+                    raise Error(f"Conflicting attachment artifact name: {name}")
+                continue
+            seen_artifacts[name] = digest
+            unique_attachments.append((name, digest, data))
+
+        deduped_refs = list(
+            dict.fromkeys(
+                list(validated_refs) + [f"artifact:{name}" for name, _, _ in prepared_attachments]
+            )
+        )
+        combined_refs = refs_list(deduped_refs)
+        legacy_deduped_refs = list(dict.fromkeys(list(validated_refs) + legacy_attachment_refs))
+        allowed_refs = (
+            (combined_refs, legacy_deduped_refs)
+            if legacy_deduped_refs != combined_refs and len(legacy_deduped_refs) <= REF_LIMIT_COUNT
+            else (combined_refs,)
         )
 
         def _same_keyed_payload(existing, candidate):
@@ -609,13 +797,17 @@ class Store:
                 and existing["in_reply_to"] == candidate["in_reply_to"]
                 and message_kind(existing) == candidate["kind"]
                 and message_subject(existing) == candidate["subject"]
-                and message_refs(existing) == candidate["refs"]
+                and message_refs(existing) in allowed_refs
                 and existing["body"] == candidate["body"]
             )
 
         warnings = list(existing_snap.warnings) if existing_snap is not None else []
+        keyed_id = None
+        candidate_check = None
         if validated_key is not None:
             keyed_id = deterministic_key_id(session, sender, validated_key)
+            if parent is not None and parent == keyed_id:
+                raise Error("Message cannot reply to itself")
             candidate_check = {
                 "from": sender,
                 "to": to_list,
@@ -629,9 +821,7 @@ class Store:
             if existing_snap is None:
                 existing_snap = self.scan(session)
                 warnings = list(existing_snap.warnings)
-            if any(
-                f"Conflicting contents for message {keyed_id};" in w for w in existing_snap.warnings
-            ):
+            if keyed_id in existing_snap.conflicts:
                 raise Error(
                     f"Idempotency key {validated_key!r} refers to conflicted message {keyed_id}"
                 )
@@ -644,18 +834,48 @@ class Store:
                     f"({keyed_id})"
                 )
 
-        for name, digest, data in prepared_attachments:
+        # Verify messages/ exists and (when keyed) target filename is free before writing artifacts.
+        with directory(self.home, "sessions", session, "messages") as msg_fd:
+            if keyed_id is not None:
+                try:
+                    os.stat(f"{keyed_id}.json", dir_fd=msg_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    existing = validate_message(read_json(msg_fd, f"{keyed_id}.json"), session)
+                    if existing["id"] != keyed_id:
+                        raise Error(
+                            f"Cannot publish idempotency key {validated_key!r}: "
+                            f"{keyed_id}.json already holds unrelated message {existing['id']}"
+                        )
+                    post_snap = self.scan(session)
+                    if keyed_id in post_snap.conflicts:
+                        raise Error(
+                            f"Idempotency key {validated_key!r} refers to conflicted message "
+                            f"{keyed_id}"
+                        )
+                    if _same_keyed_payload(existing, candidate_check):
+                        resolved = next(
+                            (m for m in post_snap.messages if m["id"] == keyed_id), existing
+                        )
+                        return resolved, list(post_snap.warnings)
+                    raise Error(
+                        f"Idempotency key {validated_key!r} already used for a different message "
+                        f"({keyed_id})"
+                    )
+
+        for name, digest, data in unique_attachments:
             self._publish_artifact_bytes(session, name, digest, data)
 
         with directory(self.home, "sessions", session, "messages") as fd:
             attempts = 1 if validated_key is not None else 10
             for _ in range(attempts):
-                ts_ms = time.time_ns() // 1_000_000
-                message_id = (
-                    deterministic_key_id(session, sender, validated_key)
-                    if validated_key is not None
-                    else uuid7_hex(ts_ms)
-                )
+                ts_ms = _current_timestamp_ms()
+                message_id = keyed_id if keyed_id is not None else uuid7_hex(ts_ms)
+                if parent is not None and parent == message_id:
+                    if validated_key is not None:
+                        raise Error("Message cannot reply to itself")
+                    continue
                 message = {
                     "v": 2,
                     "id": message_id,
@@ -672,13 +892,45 @@ class Store:
                 }
                 try:
                     publish(fd, f"{message_id}.json", json_bytes(message))
+                    if validated_key is not None:
+                        post_fp = dir_fingerprint(fd, ".json")
+                        other_changed = existing_snap._file_entries is None or any(
+                            entry[0] != f"{message_id}.json"
+                            and entry not in existing_snap._file_entries
+                            for entry in post_fp
+                        )
+                        if other_changed:
+                            post_snap = self.scan(session)
+                            if message_id in post_snap.conflicts:
+                                raise Error(
+                                    f"Idempotency key {validated_key!r} refers to conflicted "
+                                    f"message {message_id}"
+                                )
+                            resolved = next(
+                                (m for m in post_snap.messages if m["id"] == message_id), message
+                            )
+                            return resolved, list(post_snap.warnings)
                     return message, warnings
                 except FileExistsError:
                     if validated_key is None:
                         continue
                     existing = validate_message(read_json(fd, f"{message_id}.json"), session)
+                    if existing["id"] != message_id:
+                        raise Error(
+                            f"Cannot publish idempotency key {validated_key!r}: "
+                            f"{message_id}.json already holds unrelated message {existing['id']}"
+                        ) from None
+                    post_snap = self.scan(session)
+                    if message_id in post_snap.conflicts:
+                        raise Error(
+                            f"Idempotency key {validated_key!r} refers to conflicted message "
+                            f"{message_id}"
+                        ) from None
                     if _same_keyed_payload(existing, message):
-                        return existing, warnings
+                        resolved = next(
+                            (m for m in post_snap.messages if m["id"] == message_id), existing
+                        )
+                        return resolved, list(post_snap.warnings)
                     raise Error(
                         f"Idempotency key {validated_key!r} already used for a different message "
                         f"({message_id})"
@@ -719,9 +971,7 @@ class Store:
         to_list = message_recipients(message)
         if reader in to_list:
             return True
-        if not direct_only and "all" in to_list and message["from"] != reader:
-            return True
-        return False
+        return not direct_only and "all" in to_list and message["from"] != reader
 
     @staticmethod
     def filter_messages(
@@ -750,9 +1000,10 @@ class Store:
         alias(reader)
         return self.root_id, session, reader
 
-    def _read_receipt_ids(self, session, reader, addressed):
+    def _read_receipt_state(self, session, reader, addressed):
         parts = self._receipt_parts(session, reader)
         seen = set()
+        invalid_ids = set()
         warnings = []
         try:
             with directory(self.state_home, *parts) as fd:
@@ -764,9 +1015,14 @@ class Store:
                     except FileNotFoundError:
                         pass
                     except (Error, OSError) as exc:
+                        invalid_ids.add(message["id"])
                         warnings.append(f"Invalid receipt {message['id']}: {exc}")
         except FileNotFoundError:
             pass
+        return seen, invalid_ids, warnings
+
+    def _read_receipt_ids(self, session, reader, addressed):
+        seen, _, warnings = self._read_receipt_state(session, reader, addressed)
         return seen, warnings
 
     def inbox(
@@ -813,31 +1069,41 @@ class Store:
         thread=None,
     ):
         """Block until a matching unread message arrives, or until timeout expires."""
-        if timeout < 0:
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout < 0
+        ):
             raise Error("Timeout must be >= 0 (0 means unlimited)")
-        if not 0.05 <= interval <= 60.0:
+        if (
+            isinstance(interval, bool)
+            or not isinstance(interval, (int, float))
+            or not math.isfinite(interval)
+            or not 0.05 <= interval <= 60.0
+        ):
             raise Error("Interval must be between 0.05 and 60 seconds")
-        if not 0.0 <= settle <= 30.0:
+        if (
+            isinstance(settle, bool)
+            or not isinstance(settle, (int, float))
+            or not math.isfinite(settle)
+            or not 0.0 <= settle <= 30.0
+        ):
             raise Error("Settle window must be between 0 and 30 seconds")
-        deadline = None if timeout == 0 else time.monotonic() + timeout
-        fingerprint, result = self.baseline_and_read(
-            session,
-            lambda: self.inbox(
-                session,
-                reader,
-                all_messages=False,
-                direct_only=direct_only,
-                kinds=kinds,
-                sender=sender,
-                thread=thread,
-            ),
-        )
-        if result.messages:
-            return result, False
-        known_warnings = set(result.warnings)
+        self.session_path(session)
+        alias(reader)
+        if kinds is not None:
+            for k in kinds:
+                kind_value(k)
+        if sender is not None:
+            alias(sender)
+        if thread is not None:
+            checked(thread, ID, "thread ID")
 
-        def _final_timeout_check():
-            final = self.inbox(
+        deadline = None if timeout == 0 else time.monotonic() + timeout
+
+        def _read_inbox():
+            return self.inbox(
                 session,
                 reader,
                 all_messages=False,
@@ -846,36 +1112,47 @@ class Store:
                 sender=sender,
                 thread=thread,
             )
+
+        def _warning_entries(fp, warning_files):
+            return frozenset(entry for entry in fp if entry[0] in warning_files)
+
+        def _sleep_poll():
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                time.sleep(min(interval, remaining))
+            else:
+                time.sleep(interval)
+            return True
+
+        fingerprint, result = self.baseline_and_read(session, _read_inbox)
+        if result.messages:
+            return result, False
+        known_warnings = set(result.warnings)
+
+        def _final_timeout_check():
+            final = _read_inbox()
             if final.messages:
                 return final, False
             return Snapshot(messages=[], warnings=final.warnings), True
 
+        consecutive_empty = 0
+        needs_rescan = False
         while True:
             if deadline is not None and time.monotonic() >= deadline:
                 return _final_timeout_check()
             current = self.messages_fingerprint(session)
-            if current == fingerprint:
-                if deadline is not None:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        return _final_timeout_check()
-                    sleep_for = min(interval, remaining)
-                else:
-                    sleep_for = interval
-                time.sleep(sleep_for)
+            if not needs_rescan and current == fingerprint:
+                consecutive_empty = 0
+                if not _sleep_poll():
+                    return _final_timeout_check()
                 continue
             fingerprint = current
+            needs_rescan = False
             # Check newly arrived files; settle before treating a new warning as unreadable.
             for attempt in range(3):
-                result = self.inbox(
-                    session,
-                    reader,
-                    all_messages=False,
-                    direct_only=direct_only,
-                    kinds=kinds,
-                    sender=sender,
-                    thread=thread,
-                )
+                result = _read_inbox()
                 if result.messages:
                     if settle > 0:
                         wait_settle = settle
@@ -884,79 +1161,115 @@ class Store:
                         if wait_settle > 0:
                             time.sleep(wait_settle)
                         fingerprint = self.messages_fingerprint(session)
-                        result = self.inbox(
-                            session,
-                            reader,
-                            all_messages=False,
-                            direct_only=direct_only,
-                            kinds=kinds,
-                            sender=sender,
-                            thread=thread,
-                        )
+                        result = _read_inbox()
                     if result.messages:
                         return result, False
-                    known_warnings.update(result.warnings)
-                    break
+                    # Fall through to check whether post-settle warnings are new (never swallow).
+
                 new_warnings = [w for w in result.warnings if w not in known_warnings]
                 if not new_warnings:
+                    known_warnings &= set(result.warnings)
                     break
+
+                before_new = set(new_warnings)
+                warning_files = frozenset().union(
+                    *(result._warning_files.get(w, ()) for w in new_warnings)
+                )
+                before_fp = self.messages_fingerprint(session)
+                before_warn_fp = _warning_entries(before_fp, warning_files)
+
                 settle_window = settle if settle > 0 else min(0.2, interval)
                 if deadline is not None:
                     remaining = deadline - time.monotonic()
-                    if remaining <= 0:
+                    if remaining < settle_window:
+                        if remaining > 0:
+                            time.sleep(remaining)
                         return _final_timeout_check()
-                    time.sleep(min(settle_window, remaining))
+                    time.sleep(settle_window)
                 else:
                     time.sleep(settle_window)
+
                 after_settle = self.messages_fingerprint(session)
-                if after_settle != fingerprint:
+                after_warn_fp = _warning_entries(after_settle, warning_files)
+                if after_warn_fp != before_warn_fp:
                     if attempt < 2:
                         fingerprint = after_settle
                         continue
-                    # Keep fingerprint at the last scanned state so the outer loop rescans.
+                    # Keep fingerprint at the pre-settle state so the outer loop rescans.
+                    fingerprint = before_fp
+                    needs_rescan = True
                     break
-                result = self.inbox(
-                    session,
-                    reader,
-                    all_messages=False,
-                    direct_only=direct_only,
-                    kinds=kinds,
-                    sender=sender,
-                    thread=thread,
-                )
+
+                fingerprint = after_settle
+                result = _read_inbox()
                 if result.messages:
                     return result, False
                 still_new = [w for w in result.warnings if w not in known_warnings]
-                if still_new:
+                if still_new and any(w in before_new for w in still_new):
                     return Snapshot(messages=[], warnings=result.warnings), False
-                if attempt == 2:
+                if not still_new:
+                    known_warnings &= set(result.warnings)
                     break
+                if attempt == 2:
+                    needs_rescan = True
+                    break
+
+            if needs_rescan:
+                consecutive_empty = 0
+                continue
+            consecutive_empty += 1
+            # Pace sustained non-matching directory churn while keeping 0ms single mid-scan wake.
+            if consecutive_empty >= 2 and not _sleep_poll():
+                return _final_timeout_check()
+
+    def _ack_with_snapshot(self, reader, parts, message_ids, result):
+        eligible = {m["id"] for m in result.messages if self.addressed(m, reader)}
+        unique_ids = list(dict.fromkeys(message_ids))
+        missing = set(unique_ids) - eligible
+        if missing:
+            raise Error(f"Not valid inbox messages for {reader}: {', '.join(sorted(missing))}")
+        if paths_overlap(self.state_home, self.home):
+            raise Error("NOTEDROP_STATE_HOME must be outside NOTEDROP_HOME and outside sync")
+
+        already_valid: set[str] = set()
+        try:
+            with directory(self.state_home, *parts) as existing_fd:
+                for message_id in unique_ids:
+                    try:
+                        content = read_bytes(existing_fd, message_id, 0)
+                    except FileNotFoundError:
+                        continue
+                    if content == b"":
+                        already_valid.add(message_id)
+        except FileNotFoundError:
+            pass
+
+        to_create = [mid for mid in unique_ids if mid not in already_valid]
+        if not to_create:
+            return result.warnings
+
+        created_any = False
+        with directory(self.state_home, *parts, create=True) as fd:
+            try:
+                for message_id in to_create:
+                    try:
+                        touch_exclusive(fd, message_id)
+                        created_any = True
+                    except FileExistsError:
+                        read_bytes(fd, message_id, 0)
+            finally:
+                if created_any:
+                    os.fsync(fd)
+        return result.warnings
 
     def ack(self, session, reader, message_ids):
         parts = self._receipt_parts(session, reader)
         for message_id in message_ids:
             checked(message_id, ID, "message ID")
         result = self.scan(session)
-        eligible = {m["id"] for m in result.messages if self.addressed(m, reader)}
-        missing = set(message_ids) - eligible
-        if missing:
-            raise Error(f"Not valid inbox messages for {reader}: {', '.join(sorted(missing))}")
-        with directory(self.state_home, *parts, create=True) as fd:
-            for message_id in dict.fromkeys(message_ids):
-                try:
-                    # An empty, exclusively created marker is already a complete receipt.
-                    handle = os.open(
-                        message_id,
-                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                        0o600,
-                        dir_fd=fd,
-                    )
-                except FileExistsError:
-                    read_bytes(fd, message_id, 0)
-                else:
-                    os.close(handle)
-            os.fsync(fd)
-        return result.warnings
+        if not message_ids:
+            return result.warnings
+        return self._ack_with_snapshot(reader, parts, message_ids, result)
 
     def ack_matching(
         self,
@@ -969,19 +1282,17 @@ class Store:
         thread=None,
     ):
         """Explicitly acknowledge all currently unread messages matching filters."""
-        result = self.inbox(
-            session,
-            reader,
-            all_messages=False,
-            direct_only=direct_only,
-            kinds=kinds,
-            sender=sender,
-            thread=thread,
-        )
-        ids = [m["id"] for m in result.messages]
+        parts = self._receipt_parts(session, reader)
+        result = self.scan(session)
+        addressed = [m for m in result.messages if self.addressed(m, reader, direct_only)]
+        addressed = self.filter_messages(addressed, kinds=kinds, sender=sender, thread=thread)
+        seen, invalid_ids, receipt_warnings = self._read_receipt_state(session, reader, addressed)
+        warnings = list(result.warnings)
+        warnings.extend(receipt_warnings)
+        ids = [m["id"] for m in addressed if m["id"] not in seen and m["id"] not in invalid_ids]
         if not ids:
-            return [], result.warnings
-        warnings = self.ack(session, reader, ids)
+            return [], warnings
+        self._ack_with_snapshot(reader, parts, ids, result)
         return ids, warnings
 
     def reply(
@@ -1035,7 +1346,11 @@ class Store:
     @staticmethod
     def _thread_summaries(messages, replied_ids=None):
         if replied_ids is None:
-            replied_ids = {m["in_reply_to"] for m in messages if m["in_reply_to"] is not None}
+            replied_ids = {
+                m["in_reply_to"]
+                for m in messages
+                if m["in_reply_to"] is not None and m["in_reply_to"] != m["id"]
+            }
         grouped: dict[str, list[dict]] = {}
         for message in messages:
             grouped.setdefault(message["thread"], []).append(message)
@@ -1099,7 +1414,11 @@ class Store:
         snapshot = self.scan(session)
         messages = snapshot.messages
         warnings = list(snapshot.warnings)
-        replied_ids = {m["in_reply_to"] for m in messages if m["in_reply_to"] is not None}
+        replied_ids = {
+            m["in_reply_to"]
+            for m in messages
+            if m["in_reply_to"] is not None and m["in_reply_to"] != m["id"]
+        }
 
         peer_list = self._peer_summaries(messages)
 
@@ -1189,7 +1508,11 @@ class Store:
             if thread is not None
             else snapshot.messages
         )
-        replied_ids = {m["in_reply_to"] for m in base_messages if m["in_reply_to"] is not None}
+        replied_ids = {
+            m["in_reply_to"]
+            for m in base_messages
+            if m["in_reply_to"] is not None and m["in_reply_to"] != m["id"]
+        }
 
         unread_items = None
         unread_count = None
@@ -1259,6 +1582,8 @@ class Store:
                         info = os.stat(name, dir_fd=fd, follow_symlinks=False)
                         if not stat.S_ISREG(info.st_mode):
                             raise Error(f"Not a regular file: {name!r}")
+                        if info.st_size > ARTIFACT_LIMIT:
+                            raise Error(f"File exceeds {ARTIFACT_LIMIT} bytes: {name!r}")
                         items.append(
                             {"name": name, "bytes": info.st_size, "ref": f"artifact:{name}"}
                         )
@@ -1307,18 +1632,24 @@ class Store:
             raise Error("Search query must be non-empty")
         flags = 0 if case_sensitive else re.IGNORECASE
         if regex:
+            if len(query) > REGEX_PATTERN_LIMIT:
+                raise Error(f"Regular expression exceeds {REGEX_PATTERN_LIMIT} characters")
             try:
                 pattern = re.compile(query, flags)
             except re.error as exc:
                 raise Error(f"Invalid regular expression: {exc}") from exc
-            matcher = lambda text: pattern.search(text) is not None  # noqa: E731
+
+            def matcher(text: str) -> bool:
+                return pattern.search(text) is not None
+        elif case_sensitive:
+
+            def matcher(text: str) -> bool:
+                return query in text
         else:
-            needle = query if case_sensitive else query.lower()
-            matcher = (  # noqa: E731
-                (lambda text: needle in text)
-                if case_sensitive
-                else (lambda text: needle in text.lower())
-            )
+            needle = query.lower()
+
+            def matcher(text: str) -> bool:
+                return needle in text.lower()
 
         snapshot = self.scan(session)
         candidates = self.filter_messages(
@@ -1338,16 +1669,21 @@ class Store:
 
     def doctor(self, session=None, reader=None):
         """Run read-only health and sync diagnostics on the mailbox."""
+        if reader is not None:
+            alias(reader)
+        state_outside = not paths_overlap(self.state_home, self.home)
         report = {
             "ok": True,
             "home": str(self.home),
             "home_exists": self.home.exists(),
             "state_home": str(self.state_home),
-            "state_outside_home": not self.state_home.is_relative_to(self.home),
+            "state_outside_home": state_outside,
             "session": session,
             "issues": [],
             "tmp_files": [],
         }
+        if not state_outside:
+            report["issues"].append("NOTEDROP_STATE_HOME overlaps NOTEDROP_HOME")
         if session is None:
             records, warnings = self.sessions()
             report["session_count"] = len(records)
@@ -1359,6 +1695,24 @@ class Store:
         snapshot = self.scan(session)
         report["message_count"] = len(snapshot.messages)
         report["issues"].extend(snapshot.warnings)
+
+        with directory(self.home, "sessions", session) as sfd:
+            for name in sorted(os.listdir(sfd)):
+                if name.endswith(".tmp"):
+                    report["tmp_files"].append(f"session/{name}")
+            try:
+                read_bytes(sfd, "SESSION.md", SESSION_DOC_LIMIT)
+            except (Error, OSError) as exc:
+                report["issues"].append(f"SESSION.md: {exc}")
+            try:
+                guide_bytes = read_bytes(sfd, "AGENTS.md", SESSION_DOC_LIMIT)
+            except (Error, OSError) as exc:
+                report["issues"].append(f"AGENTS.md: {exc}")
+            else:
+                if guide_bytes != AGENT_GUIDE.encode():
+                    report["issues"].append(
+                        "AGENTS.md differs from this notedrop installation's AGENT_GUIDE"
+                    )
 
         with directory(self.home, "sessions", session, "messages") as fd:
             for name in sorted(os.listdir(fd)):
@@ -1372,18 +1726,56 @@ class Store:
                         report["tmp_files"].append(f"artifacts/{name}")
         except FileNotFoundError:
             pass
+        except (Error, OSError) as exc:
+            report["issues"].append(f"artifacts directory: {exc}")
 
-        artifact_list, artifact_warnings = self.artifacts(session)
-        report["artifact_count"] = len(artifact_list)
-        report["issues"].extend(artifact_warnings)
+        try:
+            artifact_list, artifact_warnings = self.artifacts(session)
+        except (Error, OSError) as exc:
+            report["artifact_count"] = 0
+            issue = f"artifacts directory: {exc}"
+            if issue not in report["issues"]:
+                report["issues"].append(issue)
+        else:
+            report["artifact_count"] = len(artifact_list)
+            report["issues"].extend(artifact_warnings)
 
         if reader is not None:
+            parts = self._receipt_parts(session, reader)
             addressed = [m for m in snapshot.messages if self.addressed(m, reader)]
-            seen, receipt_warnings = self._read_receipt_ids(session, reader, addressed)
-            report["unread_count"] = sum(1 for m in addressed if m["id"] not in seen)
-            for w in receipt_warnings:
-                if w not in report["issues"]:
-                    report["issues"].append(w)
+            try:
+                seen, receipt_warnings = self._read_receipt_ids(session, reader, addressed)
+            except (Error, OSError) as exc:
+                report["unread_count"] = len(addressed)
+                report["issues"].append(f"receipt directory: {exc}")
+            else:
+                report["unread_count"] = sum(1 for m in addressed if m["id"] not in seen)
+                for w in receipt_warnings:
+                    if w not in report["issues"]:
+                        report["issues"].append(w)
+                addressed_ids = {m["id"] for m in addressed}
+                try:
+                    with directory(self.state_home, *parts) as rfd:
+                        for name in sorted(os.listdir(rfd)):
+                            if name in addressed_ids:
+                                continue
+                            if not ID.fullmatch(name):
+                                issue = f"Stray receipt entry {name!r}"
+                                if issue not in report["issues"]:
+                                    report["issues"].append(issue)
+                                continue
+                            try:
+                                read_bytes(rfd, name, 0)
+                            except (Error, OSError) as exc:
+                                issue = f"Invalid receipt {name}: {exc}"
+                                if issue not in report["issues"]:
+                                    report["issues"].append(issue)
+                except FileNotFoundError:
+                    pass
+                except (Error, OSError) as exc:
+                    issue = f"receipt directory: {exc}"
+                    if issue not in report["issues"]:
+                        report["issues"].append(issue)
 
         report["ok"] = len(report["issues"]) == 0
         return report
