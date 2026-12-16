@@ -104,6 +104,15 @@ _ALLOWED_BOT_EMAIL_RE = re.compile(
 _DEPENDABOT_MANIFEST_FILES = frozenset(
     {"uv.lock", "pyproject.toml", "package-lock.json", "package.json", "go.mod", "go.sum"}
 )
+_CONTRACT_AND_HOOK_DOCS = frozenset(
+    {
+        "README.md",
+        "docs/protocol.md",
+        "docs/commands.md",
+        "docs/host-integrations.md",
+        "docs/ci.md",
+    }
+)
 _REQUIREMENTS_RE = re.compile(r"^requirements.*\.txt$")
 _DEV_GROUP_RE = re.compile(
     r"\b(dev(elopment)?[- ]dependencies|minor[- ]and[- ]patch)\b", re.IGNORECASE
@@ -669,11 +678,14 @@ def _head_summary_blocking(
 
 
 def _is_docs_only_path(path: str) -> bool:
-    if not path or path.startswith("/") or ".." in path.split("/"):
+    if not path or path.startswith("/"):
         return False
-    if path.rsplit("/", 1)[-1] == "AGENTS.md":
+    parts = path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
         return False
-    return path == "README.md" or (path.startswith("docs/") and path.endswith(".md"))
+    if path in _CONTRACT_AND_HOOK_DOCS or parts[-1] == "AGENTS.md":
+        return False
+    return path.startswith("docs/") and path.endswith(".md")
 
 
 def _is_dependabot_manifest_path(path: str) -> bool:
@@ -703,7 +715,12 @@ def review_exemption(snapshot: Snapshot) -> str | None:
     files = snapshot.get("changed_files") or []
     if not files or snapshot.get("has_renamed_files"):
         return None
-    if all(_is_docs_only_path(path) for path in files):
+    owner = snapshot.get("owner")
+    if (
+        owner
+        and snapshot.get("pr_author") == owner
+        and all(_is_docs_only_path(path) for path in files)
+    ):
         return "docs_only"
     if snapshot.get("pr_author") == "dependabot[bot]" and all(
         _is_dependabot_manifest_path(path) for path in files

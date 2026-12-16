@@ -26,6 +26,7 @@ SCRIPT = Path(__file__).resolve().with_name("check_tla.py")
 SPECS_DIR = REPO / "specs"
 EXPECTED_SPECS = (
     "MessagePublication",
+    "QuorumWait",
     "ReadReceiptLifecycle",
     "ReviewGateContract",
     "SessionAndAttach",
@@ -48,7 +49,7 @@ class CheckTlaTest(unittest.TestCase):
         }
         self.assertLessEqual(modules, set(sys.stdlib_module_names))
 
-    def test_discovers_all_five_repo_specs_with_matching_module_headers(self) -> None:
+    def test_discovers_all_six_repo_specs_with_matching_module_headers(self) -> None:
         pairs = discover_specs(SPECS_DIR)
         self.assertEqual([pair.tla.stem for pair in pairs], list(EXPECTED_SPECS))
         for pair in pairs:

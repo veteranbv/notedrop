@@ -67,6 +67,7 @@ def _replace_summary_state(snapshot: dict, state: dict) -> None:
 
 def _exempt_docs_snapshot() -> dict:
     snapshot = _base()
+    snapshot["pr_author"] = snapshot["owner"]
     snapshot["changed_files"] = ["docs/sync.md"]
     snapshot["has_renamed_files"] = False
     snapshot["comments"].remove(_request(snapshot))
@@ -535,6 +536,75 @@ class ReviewContractSmokeTest(unittest.TestCase):
         )
         verdict = rc.evaluate(snapshot)
         self.assertTrue(verdict.qualified, verdict.reasons)
+
+    # SEC-09: docs_only requires owner author and non-contract docs/*.md paths
+    def test_docs_only_exemption_allows_owner_non_contract_docs(self) -> None:
+        snapshot = _base()
+        snapshot["pr_author"] = snapshot["owner"]
+        snapshot["changed_files"] = ["docs/sync.md"]
+        snapshot["has_renamed_files"] = False
+        snapshot["comments"] = []
+        self.assertEqual(rc.review_exemption(snapshot), "docs_only")
+        verdict = rc.evaluate(snapshot)
+        self.assertTrue(verdict.qualified, verdict.reasons)
+        self.assertEqual(verdict.exemption, "docs_only")
+
+    def test_docs_only_exemption_rejects_external_or_missing_pr_author(self) -> None:
+        for pr_author in ("external-contributor", "", None):
+            with self.subTest(pr_author=pr_author):
+                snapshot = _base()
+                if pr_author is None:
+                    snapshot.pop("pr_author", None)
+                else:
+                    snapshot["pr_author"] = pr_author
+                snapshot["changed_files"] = ["docs/sync.md"]
+                snapshot["has_renamed_files"] = False
+                snapshot["comments"] = []
+                self.assertIsNone(rc.review_exemption(snapshot))
+                self.assert_blocked(snapshot, "code_review:request_missing")
+
+        # External PRs touching docs/sync.md still qualify once owner-requested
+        # Codex review completes normally.
+        reviewed_external = _base()
+        reviewed_external["pr_author"] = "external-contributor"
+        reviewed_external["changed_files"] = ["docs/sync.md"]
+        reviewed_external["has_renamed_files"] = False
+        self.assertIsNone(rc.review_exemption(reviewed_external))
+        verdict = rc.evaluate(reviewed_external)
+        self.assertTrue(verdict.qualified, verdict.reasons)
+        self.assertIsNone(verdict.exemption)
+
+    def test_docs_only_exemption_rejects_contract_and_hook_docs(self) -> None:
+        blocked_paths = (
+            "README.md",
+            "docs/protocol.md",
+            "docs/commands.md",
+            "docs/host-integrations.md",
+            "docs/ci.md",
+            "AGENTS.md",
+            "docs/AGENTS.md",
+            "docs/./ci.md",
+            "docs//protocol.md",
+            "docs/../README.md",
+        )
+        for path in blocked_paths:
+            with self.subTest(path=path):
+                snapshot = _base()
+                snapshot["pr_author"] = snapshot["owner"]
+                snapshot["changed_files"] = [path]
+                snapshot["has_renamed_files"] = False
+                snapshot["comments"] = []
+                self.assertIsNone(rc.review_exemption(snapshot))
+                self.assert_blocked(snapshot, "code_review:request_missing")
+
+        # Mixing an exempt doc with a contract doc requires full Codex review.
+        mixed = _base()
+        mixed["pr_author"] = mixed["owner"]
+        mixed["changed_files"] = ["docs/sync.md", "docs/protocol.md"]
+        mixed["has_renamed_files"] = False
+        mixed["comments"] = []
+        self.assertIsNone(rc.review_exemption(mixed))
+        self.assert_blocked(mixed, "code_review:request_missing")
 
     # F-14: review_qualification.gh catches TimeoutExpired inside retry loop
     def test_qualification_gh_retries_on_timeout_and_raises_runtime_error(self) -> None:
