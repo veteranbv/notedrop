@@ -400,6 +400,37 @@ class ReviewContractSmokeTest(unittest.TestCase):
         multi_ok = _dependabot_snapshot("Bump a from 1.0.0 to 1.1.0 and b from 0.2.1 to 0.2.2")
         self.assertEqual(rc.review_exemption(multi_ok), "dependabot_minor_or_patch")
 
+        # 4-part PEP 440/typeshed minor/patch bumps are allowed; downgrades, major,
+        # 5-part, pre-release/suffixed, and 0.x minor bumps remain gated.
+        self.assertEqual(
+            rc.review_exemption(
+                _dependabot_snapshot(
+                    "chore(deps-dev): bump types-pyyaml from 6.0.12.20261122 to 6.0.12.20261206"
+                )
+            ),
+            "dependabot_minor_or_patch",
+        )
+        self.assertEqual(
+            rc.review_exemption(_dependabot_snapshot("Bump foo from 0.1.0.1 to 0.1.0.2")),
+            "dependabot_minor_or_patch",
+        )
+        self.assertIsNone(
+            rc.review_exemption(_dependabot_snapshot("Bump foo from 0.1.0.1 to 0.2.0.1"))
+        )
+        self.assertIsNone(
+            rc.review_exemption(_dependabot_snapshot("Bump foo from 6.0.12.20261206 to 6.0.12.20261122"))
+        )
+        self.assertIsNone(
+            rc.review_exemption(
+                _dependabot_snapshot("Bump minor-and-patch: foo from 1.2.3.1 to 1.2.3.2-rc1")
+            )
+        )
+        self.assertIsNone(
+            rc.review_exemption(
+                _dependabot_snapshot("Bump minor-and-patch: foo from 1.2.3.1 to 1.2.3.1.5")
+            )
+        )
+
     # F-7: edited request filtered in _latest_request and recoverable via newer unedited request
     def test_edited_request_ignored_by_latest_request_and_recoverable(self) -> None:
         # Edited request alone must block and NOT report code_review completed.

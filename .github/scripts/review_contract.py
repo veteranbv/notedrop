@@ -118,7 +118,10 @@ _DEV_GROUP_RE = re.compile(
     r"\b(dev(elopment)?[- ]dependencies|minor[- ]and[- ]patch)\b", re.IGNORECASE
 )
 _SEMVER_BUMP_RE = re.compile(
-    r"\bfrom\s+v?(\d+)\.(\d+)\.(\d+)\s+to\s+v?(\d+)\.(\d+)\.(\d+)\b",
+    r"\bfrom\s+v?(?P<maj1>\d+)\.(?P<min1>\d+)\.(?P<pat1>\d+)"
+    r"(?:\.(?P<rev1>\d+))?(?P<suf1>(?:\.\w|[-+_a-zA-Z])[^\s,;)]*)?"
+    r"\s+to\s+v?(?P<maj2>\d+)\.(?P<min2>\d+)\.(?P<pat2>\d+)"
+    r"(?:\.(?P<rev2>\d+))?(?P<suf2>(?:\.\w|[-+_a-zA-Z])[^\s,;)]*)?",
     re.IGNORECASE,
 )
 _ROW_KIND: dict[str, Kind] = {"Code Review": "code_review", "Security Review": "security_review"}
@@ -698,12 +701,17 @@ def _is_dependabot_manifest_path(path: str) -> bool:
 
 
 def _is_minor_or_patch_bump(match: re.Match[str]) -> bool:
-    maj1, min1, pat1, maj2, min2, pat2 = (int(g) for g in match.groups())
+    if match.group("suf1") or match.group("suf2"):
+        return False
+    maj1, min1, pat1 = int(match.group("maj1")), int(match.group("min1")), int(match.group("pat1"))
+    maj2, min2, pat2 = int(match.group("maj2")), int(match.group("min2")), int(match.group("pat2"))
+    rev1 = int(match.group("rev1") or 0)
+    rev2 = int(match.group("rev2") or 0)
     if maj1 != maj2:
         return False
     if maj1 == 0:
-        return min1 == min2 and pat2 > pat1
-    return (min2, pat2) > (min1, pat1)
+        return min1 == min2 and (pat2, rev2) > (pat1, rev1)
+    return (min2, pat2, rev2) > (min1, pat1, rev1)
 
 
 def review_exemption(snapshot: Snapshot) -> str | None:
