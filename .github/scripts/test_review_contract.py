@@ -418,7 +418,9 @@ class ReviewContractSmokeTest(unittest.TestCase):
             rc.review_exemption(_dependabot_snapshot("Bump foo from 0.1.0.1 to 0.2.0.1"))
         )
         self.assertIsNone(
-            rc.review_exemption(_dependabot_snapshot("Bump foo from 6.0.12.20261206 to 6.0.12.20261122"))
+            rc.review_exemption(
+                _dependabot_snapshot("Bump foo from 6.0.12.20261206 to 6.0.12.20261122")
+            )
         )
         self.assertIsNone(
             rc.review_exemption(
