@@ -2,8 +2,9 @@
 
 Standard-library only. Fails closed if the directory is missing or empty, if
 any `.tla` spec lacks a matching `.cfg` (or vice versa), if `tla2tools.jar` or
-`java` cannot be resolved, or if TLC does not exit 0 with its explicit success
-marker.
+`java` cannot be resolved, if TLC does not exit 0 with its explicit success
+marker, or (when `--coverage` is enabled) if coverage output is missing,
+incomplete, empty, or reports dead actions under `--fail-on-dead-actions`.
 """
 
 from __future__ import annotations
@@ -22,6 +23,8 @@ from pathlib import Path
 from typing import Final
 
 SUCCESS_MARKER: Final = "Model checking completed. No error has been found."
+COVERAGE_HEADER_PREFIX: Final = "The coverage statistics at "
+COVERAGE_END_MARKER: Final = "End of statistics."
 DEFAULT_TIMEOUT: Final = 120
 DEFAULT_JAR_LOCATIONS: Final = (
     Path("/usr/local/share/tlaplus/tla2tools.jar"),
@@ -31,6 +34,10 @@ _STATES_RE: Final = re.compile(
     r"(?P<generated>\d+)\s+states generated,\s+(?P<distinct>\d+)\s+distinct states found"
 )
 _DEPTH_RE: Final = re.compile(r"The depth of the complete state graph search is\s+(?P<depth>\d+)")
+_COVERAGE_ACTION_RE: Final = re.compile(
+    r"^<(?P<name>\S+)\s+line\s+(?P<line>\d+),\s+col\s+\d+\s+to\s+line\s+\d+,\s+col\s+\d+\s+"
+    r"of\s+module\s+(?P<module>[^\s>(]+)(?:\s+\([^)]*\))?>:\s*(?P<distinct>\d+):(?P<total>\d+)\s*$"
+)
 
 CommandRunner = Callable[[list[str], int, Path], subprocess.CompletedProcess[str]]
 
@@ -46,6 +53,15 @@ class SpecPair:
 
 
 @dataclass(frozen=True)
+class ActionCoverage:
+    name: str
+    module: str
+    line: int
+    distinct: int
+    total: int
+
+
+@dataclass(frozen=True)
 class SpecResult:
     name: str
     passed: bool
@@ -56,6 +72,8 @@ class SpecResult:
     elapsed_s: float
     output: str
     error: str | None = None
+    actions: tuple[ActionCoverage, ...] | None = None
+    dead_actions: tuple[str, ...] | None = None
 
 
 def discover_specs(specs_dir: Path) -> list[SpecPair]:
@@ -137,6 +155,49 @@ def _parse_stats(output: str) -> tuple[int | None, int | None, int | None]:
     return generated, distinct, depth
 
 
+def parse_coverage(
+    output: str,
+) -> tuple[bool, tuple[ActionCoverage, ...], tuple[str, ...]]:
+    """Extract action coverage rows from the final TLC coverage statistics block.
+
+    Compatible with both TLC v1.7.4 (2.19) and newer TLC 2026.x output formats.
+    Returns `(complete, actions, dead_actions)` where `complete` is True only
+    when both `The coverage statistics at ...` and `End of statistics.` appear
+    for the final block, and `dead_actions` lists action names with zero total
+    executions (`total == 0`). Stuttering actions (`distinct == 0, total > 0`)
+    are not dead.
+    """
+    lines = output.splitlines()
+    start_idx: int | None = None
+    for idx, line in enumerate(lines):
+        if line.startswith(COVERAGE_HEADER_PREFIX):
+            start_idx = idx + 1
+    if start_idx is None:
+        return False, (), ()
+
+    actions: list[ActionCoverage] = []
+    end_found = False
+    for line in lines[start_idx:]:
+        if line.strip() == COVERAGE_END_MARKER:
+            end_found = True
+            break
+        match = _COVERAGE_ACTION_RE.match(line)
+        if match is None:
+            continue
+        actions.append(
+            ActionCoverage(
+                name=match.group("name"),
+                module=match.group("module"),
+                line=int(match.group("line")),
+                distinct=int(match.group("distinct")),
+                total=int(match.group("total")),
+            )
+        )
+
+    dead_actions = tuple(action.name for action in actions if action.total == 0)
+    return end_found, tuple(actions), dead_actions
+
+
 def run_spec(
     spec: SpecPair,
     *,
@@ -144,9 +205,12 @@ def run_spec(
     java: str,
     timeout: int = DEFAULT_TIMEOUT,
     coverage: bool = False,
+    fail_on_dead_actions: bool = False,
     runner: CommandRunner = _default_runner,
 ) -> SpecResult:
     """Model-check one TLA+ specification and require both exit 0 and success marker."""
+    if fail_on_dead_actions and not coverage:
+        raise TlaCheckError("--fail-on-dead-actions requires --coverage")
     start = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="notedrop-tlc-") as tmp_root:
         workdir = Path(tmp_root)
@@ -201,6 +265,31 @@ def run_spec(
             error = f"TLC exited with code {completed.returncode}"
         else:
             error = "TLC exited 0 without expected success marker"
+
+    actions: tuple[ActionCoverage, ...] | None = None
+    dead_actions: tuple[str, ...] | None = None
+    if coverage:
+        coverage_source = combined[combined.rfind(SUCCESS_MARKER) :] if passed else combined
+        cov_complete, parsed_actions, parsed_dead = parse_coverage(coverage_source)
+        if cov_complete:
+            actions = parsed_actions
+            dead_actions = parsed_dead
+        if passed:
+            if not cov_complete:
+                passed = False
+                error = "Missing or incomplete TLC coverage statistics output"
+            elif not parsed_actions:
+                passed = False
+                error = "TLC coverage statistics reported zero actions"
+            elif fail_on_dead_actions and parsed_dead:
+                passed = False
+                dead_summary = ", ".join(
+                    f"{action.name} ({action.module}:{action.line})"
+                    for action in parsed_actions
+                    if action.total == 0
+                )
+                error = f"Dead actions never fired (0 executions): {dead_summary}"
+
     return SpecResult(
         name=spec.tla.stem,
         passed=passed,
@@ -211,6 +300,8 @@ def run_spec(
         elapsed_s=elapsed,
         output=combined,
         error=error,
+        actions=actions,
+        dead_actions=dead_actions,
     )
 
 
@@ -229,9 +320,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Print TLC coverage at one-minute intervals and completion",
     )
+    parser.add_argument(
+        "--fail-on-dead-actions",
+        action="store_true",
+        help="Fail closed when --coverage reports any action with zero executions",
+    )
     args = parser.parse_args(argv)
     if args.timeout <= 0:
         print("timeout must be a positive integer", file=sys.stderr)
+        return 2
+    if args.fail_on_dead_actions and not args.coverage:
+        print("--fail-on-dead-actions requires --coverage", file=sys.stderr)
         return 2
     try:
         specs = discover_specs(args.specs_dir)
@@ -243,15 +342,27 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     failures: list[SpecResult] = []
     for spec in specs:
-        result = run_spec(spec, jar=jar, java=java, timeout=args.timeout, coverage=args.coverage)
+        result = run_spec(
+            spec,
+            jar=jar,
+            java=java,
+            timeout=args.timeout,
+            coverage=args.coverage,
+            fail_on_dead_actions=args.fail_on_dead_actions,
+        )
         if args.coverage and result.passed:
             print(result.output)
-        stats = (
-            f"states={result.states_generated} distinct={result.distinct_states} "
-            f"depth={result.depth}"
-            if result.states_generated is not None
-            else "states=unknown"
-        )
+        stats_parts: list[str] = []
+        if result.states_generated is not None:
+            stats_parts.append(
+                f"states={result.states_generated} distinct={result.distinct_states} "
+                f"depth={result.depth}"
+            )
+        else:
+            stats_parts.append("states=unknown")
+        if result.actions is not None and result.dead_actions is not None:
+            stats_parts.append(f"actions={len(result.actions)} dead={len(result.dead_actions)}")
+        stats = ", ".join(stats_parts)
         status = "PASS" if result.passed else "FAIL"
         print(f"[{status}] {result.name} ({stats}, {result.elapsed_s:.2f}s)")
         if not result.passed:

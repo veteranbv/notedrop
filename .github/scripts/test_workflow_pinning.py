@@ -182,7 +182,7 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertIn('ruff" check notedrop tests .github/scripts bin/notedrop', ci)
         self.assertIn('ruff" format --check notedrop tests .github/scripts bin/notedrop', ci)
         self.assertIn('zizmor" --offline .github\n', ci)
-        self.assertIn("check_tla.py specs --coverage", ci)
+        self.assertIn("check_tla.py specs --coverage --fail-on-dead-actions", ci)
 
         release = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
         self.assertIn("tarfile", release)

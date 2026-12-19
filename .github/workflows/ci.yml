@@ -137,7 +137,7 @@ jobs:
             "https://github.com/tlaplus/tlaplus/releases/download/v${TLA2TOOLS_VERSION}/tla2tools.jar" \
             --output "${jar}"
           printf '%s  %s\n' "${TLA2TOOLS_SHA256}" "${jar}" | sha256sum --check --strict
-          TLA2TOOLS_JAR="${jar}" python3 .github/scripts/check_tla.py specs --coverage
+          TLA2TOOLS_JAR="${jar}" python3 .github/scripts/check_tla.py specs --coverage --fail-on-dead-actions
       - name: Audit workflow security
         # Offline static audit: privileged triggers, injection, credential
         # persistence and permissions. Intentional exceptions carry an inline

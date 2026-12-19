@@ -4,13 +4,14 @@ Run from the repository root with Java and a local `tla2tools.jar`. Set
 `TLA2TOOLS_JAR` if the jar is outside the runner's search paths.
 
     python3 .github/scripts/check_tla.py specs
-    python3 .github/scripts/check_tla.py specs --coverage
+    python3 .github/scripts/check_tla.py specs --coverage --fail-on-dead-actions
 
-The second command matches CI. It passes `-coverage 1` to TLC and prints
-coverage at one-minute intervals and at completion. Each model runs in a
-temporary directory with its matching configuration. Check the action counts
-as well as the exit status. A terminal self-loop can produce no new states
-even when it ran. A zero execution count warrants investigation.
+The second command matches CI. It passes `-coverage 1` to TLC, prints
+coverage at one-minute intervals and at completion, and fails closed if
+coverage output is missing, incomplete, empty, or reports any action with
+zero total executions. Each model runs in a temporary directory with its
+matching configuration. A terminal self-loop can produce no new distinct
+states (`0:N` with `N > 0`) and still passes; `0:0` fails the check.
 
 | Model | What it checks |
 | --- | --- |
