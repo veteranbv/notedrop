@@ -1,8 +1,8 @@
 ---- MODULE ReviewGateContract ----
-\* @sync-commit 9832fa02ea7ebe6b0036ec28cb008bf5384ddb18
-\* @covers .github/scripts/review_contract.py
-\* @covers .github/workflows/review-gate-retrigger.yml
-\* @covers .github/workflows/review-gate-trusted.yml
+\* @sync-commit: 9832fa02ea7ebe6b0036ec28cb008bf5384ddb18
+\* @covers: .github/scripts/review_contract.py
+\* @covers: .github/workflows/review-gate-retrigger.yml
+\* @covers: .github/workflows/review-gate-trusted.yml
 \* Fixed-design TLA+ model of notedrop's exact-version Codex review gate and retrigger workflows.
 \* Fixes verified here:
 \* 1. .github/scripts/review_contract.py:637-654, .github/scripts/review_contract.py:830-844 (AdvisorySecurityNeverBypassed):

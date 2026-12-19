@@ -1,7 +1,7 @@
 ---- MODULE QuorumWait ----
-\* @sync-commit 9832fa02ea7ebe6b0036ec28cb008bf5384ddb18
-\* @covers notedrop/store.py
-\* @covers notedrop/cli.py
+\* @sync-commit: 9832fa02ea7ebe6b0036ec28cb008bf5384ddb18
+\* @covers: notedrop/store.py
+\* @covers: notedrop/cli.py
 \* Quorum and final timeout scan in notedrop/store.py:1291-1344.
 \* Partial output and missing peers in notedrop/cli.py:1898-1924.
 \* Permanent TLA+ model of notedrop quorum `wait --expect P1,P2` (exit codes 0/3/4/130/143).

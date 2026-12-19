@@ -1,7 +1,7 @@
 ---- MODULE WaitAndSettle ----
-\* @sync-commit 9832fa02ea7ebe6b0036ec28cb008bf5384ddb18
-\* @covers notedrop/store.py
-\* @covers notedrop/cli.py
+\* @sync-commit: 9832fa02ea7ebe6b0036ec28cb008bf5384ddb18
+\* @covers: notedrop/store.py
+\* @covers: notedrop/cli.py
 \* The two readable files stand for different expected peers after filtering.
 \* Terminal states commit the result before output (notedrop/cli.py:1898-1924).
 \* Fixed-design TLA+ model of notedrop `wait` (exit codes 0/3/4/130/143).

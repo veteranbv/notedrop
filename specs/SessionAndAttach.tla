@@ -1,8 +1,8 @@
 ---- MODULE SessionAndAttach ----
-\* @sync-commit 9832fa02ea7ebe6b0036ec28cb008bf5384ddb18
-\* @covers notedrop/store.py
-\* @covers notedrop/fs.py
-\* @covers docs/protocol.md
+\* @sync-commit: 9832fa02ea7ebe6b0036ec28cb008bf5384ddb18
+\* @covers: notedrop/store.py
+\* @covers: notedrop/fs.py
+\* @covers: docs/protocol.md
 \* Fixed-design TLA+ model of notedrop session creation/sync, multi-artifact send --attach --key,
 \* and atomic temp-file fetch -o [--force].
 \* Fixes verified here:

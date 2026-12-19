@@ -1,7 +1,7 @@
 ---- MODULE MessagePublication ----
-\* @sync-commit 9832fa02ea7ebe6b0036ec28cb008bf5384ddb18
-\* @covers notedrop/store.py
-\* @covers notedrop/fs.py
+\* @sync-commit: 9832fa02ea7ebe6b0036ec28cb008bf5384ddb18
+\* @covers: notedrop/store.py
+\* @covers: notedrop/fs.py
 \* Payloads abstract normalized records (notedrop/store.py:95-102).
 \* Private staging and linking follow notedrop/fs.py:388-453.
 \* Fixed-design TLA+ model for notedrop message publication and --key idempotency.

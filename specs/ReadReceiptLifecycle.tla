@@ -1,7 +1,7 @@
 ---- MODULE ReadReceiptLifecycle ----
-\* @sync-commit 9832fa02ea7ebe6b0036ec28cb008bf5384ddb18
-\* @covers notedrop/store.py
-\* @covers notedrop/fs.py
+\* @sync-commit: 9832fa02ea7ebe6b0036ec28cb008bf5384ddb18
+\* @covers: notedrop/store.py
+\* @covers: notedrop/fs.py
 \* Fixed-design TLA+ model of notedrop read-receipt lifecycle.
 \* Fixes verified here:
 \* 1. Store._ack_with_snapshot() (notedrop/store.py:1430-1475):
