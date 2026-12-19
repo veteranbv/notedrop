@@ -30,13 +30,18 @@ DEFAULT_JAR_LOCATIONS: Final = (
     Path("/usr/local/share/tlaplus/tla2tools.jar"),
     Path("/opt/homebrew/share/tlaplus/tla2tools.jar"),
 )
+_COUNT_RE: Final = r"\d+(?:,\d+)*"
 _STATES_RE: Final = re.compile(
-    r"(?P<generated>\d+)\s+states generated,\s+(?P<distinct>\d+)\s+distinct states found"
+    rf"(?P<generated>{_COUNT_RE})\s+states generated,\s+"
+    rf"(?P<distinct>{_COUNT_RE})\s+distinct states found"
 )
-_DEPTH_RE: Final = re.compile(r"The depth of the complete state graph search is\s+(?P<depth>\d+)")
+_DEPTH_RE: Final = re.compile(
+    rf"The depth of the complete state graph search is\s+(?P<depth>{_COUNT_RE})"
+)
 _COVERAGE_ACTION_RE: Final = re.compile(
     r"^<(?P<name>\S+)\s+line\s+(?P<line>\d+),\s+col\s+\d+\s+to\s+line\s+\d+,\s+col\s+\d+\s+"
-    r"of\s+module\s+(?P<module>[^\s>(]+)(?:\s+\([^)]*\))?>:\s*(?P<distinct>\d+):(?P<total>\d+)\s*$"
+    r"of\s+module\s+(?P<module>[^\s>(]+)(?:\s+\([^)]*\))?>:\s*"
+    rf"(?P<distinct>{_COUNT_RE}):(?P<total>{_COUNT_RE})\s*$"
 )
 
 CommandRunner = Callable[[list[str], int, Path], subprocess.CompletedProcess[str]]
@@ -144,14 +149,18 @@ def _default_runner(cmd: list[str], timeout: int, cwd: Path) -> subprocess.Compl
     )
 
 
+def _parse_count(raw: str) -> int:
+    return int(raw.replace(",", ""))
+
+
 def _parse_stats(output: str) -> tuple[int | None, int | None, int | None]:
     states_match = None
     for match in _STATES_RE.finditer(output):
         states_match = match
     depth_match = _DEPTH_RE.search(output)
-    generated = int(states_match.group("generated")) if states_match else None
-    distinct = int(states_match.group("distinct")) if states_match else None
-    depth = int(depth_match.group("depth")) if depth_match else None
+    generated = _parse_count(states_match.group("generated")) if states_match else None
+    distinct = _parse_count(states_match.group("distinct")) if states_match else None
+    depth = _parse_count(depth_match.group("depth")) if depth_match else None
     return generated, distinct, depth
 
 
@@ -189,8 +198,8 @@ def parse_coverage(
                 name=match.group("name"),
                 module=match.group("module"),
                 line=int(match.group("line")),
-                distinct=int(match.group("distinct")),
-                total=int(match.group("total")),
+                distinct=_parse_count(match.group("distinct")),
+                total=_parse_count(match.group("total")),
             )
         )
 
