@@ -26,6 +26,7 @@ from .fs import (
     read_json,
     read_regular_file,
     touch_exclusive,
+    try_claim,
 )
 from .instructions import AGENT_GUIDE
 
@@ -92,6 +93,10 @@ def _format_session_goal(goal: str) -> str:
 
 
 def _same_record_except_ts(first: dict, second: dict) -> bool:
+    if {first["v"], second["v"]} == {2, 3}:
+        # Compare validated records without rewriting either copy.
+        older, newer = (first, second) if first["v"] == 2 else (second, first)
+        return not newer["meta"] and all(older[k] == newer[k] for k in FIELDS_V2 - {"v", "ts"})
     if first["v"] != second["v"]:
         return False
     return all(first[k] == second[k] for k in first if k != "ts")
@@ -1138,6 +1143,35 @@ class Store:
         alias(reader)
         return self.root_id, session, reader
 
+    def join_warnings(self, session, peers):
+        snapshot = self.scan(session)
+        known = {m["from"] for m in snapshot.messages}
+        for message in snapshot.messages:
+            known.update(message_recipients(message))
+        warnings = list(snapshot.warnings)
+        for peer in peers:
+            root, name, reader = self._receipt_parts(session, peer)
+            reasons = []
+            if reader in known:
+                reasons.append("session messages")
+            try:
+                with directory(self.state_home, root, name, reader):
+                    reasons.append("local receipts")
+            except FileNotFoundError:
+                pass
+            try:
+                with directory(self.state_home, root, name, ".claims", reader) as fd:
+                    if not try_claim(fd, probe=True):
+                        reasons.append("active local wait")
+            except FileNotFoundError:
+                pass
+            if reasons:
+                warnings.append(
+                    f"Alias {reader} already in use ({', '.join(reasons)}). "
+                    "Choose a distinct alias unless resuming."
+                )
+        return warnings
+
     def _read_receipt_state(self, session, reader, addressed):
         parts = self._receipt_parts(session, reader)
         seen = set()
@@ -1269,6 +1303,14 @@ class Store:
                 snap.messages = [m for m in snap.messages if m["from"] in expect_set]
             return snap
 
+        with directory(
+            self.state_home, self.root_id, session, ".claims", reader, create=True
+        ) as fd:
+            if not try_claim(fd):
+                raise Error(f"Alias {reader} already has an active local wait in {session}")
+            return self._wait_poll(session, _read_inbox, expect_set, deadline, interval, settle)
+
+    def _wait_poll(self, session, _read_inbox, expect_set, deadline, interval, settle):
         def _quorum_met(messages):
             if expect_set is None:
                 return bool(messages)
@@ -1411,18 +1453,25 @@ class Store:
         if not to_create:
             return result.warnings
 
-        created_any = False
+        completed = []
         with directory(self.state_home, *parts, create=True) as fd:
             try:
-                for message_id in to_create:
-                    try:
-                        touch_exclusive(fd, message_id)
-                        created_any = True
-                    except FileExistsError:
-                        read_bytes(fd, message_id, 0)
-            finally:
-                if created_any:
+                try:
+                    for message_id in to_create:
+                        try:
+                            touch_exclusive(fd, message_id)
+                        except FileExistsError:
+                            read_bytes(fd, message_id, 0)
+                        completed.append(message_id)
+                finally:
+                    # A racing creator may have closed the file without syncing the directory.
                     os.fsync(fd)
+            except (Error, OSError) as exc:
+                if completed:
+                    exc.add_note(
+                        f"Receipts written or verified before failure: {', '.join(completed)}"
+                    )
+                raise
         return result.warnings
 
     def ack(self, session, reader, message_ids):

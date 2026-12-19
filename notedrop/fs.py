@@ -189,6 +189,15 @@ def directory(root: Path, *parts: str, create: bool = False):
         os.close(fd)
 
 
+def try_claim(fd: int, *, probe: bool = False) -> bool:
+    """Hold a local lock until the directory descriptor closes. Never unlink its inode."""
+    try:
+        fcntl.flock(fd, (fcntl.LOCK_SH if probe else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
 def touch_exclusive(fd: int, name: str) -> None:
     """Exclusively create an empty 0o600 regular file without following symlinks."""
     component(name)
@@ -381,7 +390,7 @@ def publish(fd: int, name: str, content: bytes) -> None:
     component(name)
     temp = f".{secrets.token_hex(16)}.tmp"
     raw_fd = None
-    temp_created = False
+    cleanup_temp = True
     published = False
     link_attempted = False
     primary_error: BaseException | None = None
@@ -392,7 +401,6 @@ def publish(fd: int, name: str, content: bytes) -> None:
             0o600,
             dir_fd=fd,
         )
-        temp_created = True
         stream = os.fdopen(raw_fd, "wb")
         raw_fd = None
         with stream:
@@ -407,6 +415,7 @@ def publish(fd: int, name: str, content: bytes) -> None:
         if link_attempted:
             primary_error = exc
             raise
+        cleanup_temp = False  # O_EXCL collision belongs to another publisher.
         err = Error(f"Could not safely publish {name!r}; temporary file creation failed: {exc}")
         primary_error = err
         raise err from exc
@@ -430,7 +439,7 @@ def publish(fd: int, name: str, content: bytes) -> None:
         if raw_fd is not None:
             with contextlib.suppress(OSError):
                 os.close(raw_fd)
-        if temp_created:
+        if cleanup_temp:
             try:
                 os.unlink(temp, dir_fd=fd)
             except FileNotFoundError:

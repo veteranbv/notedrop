@@ -1,0 +1,39 @@
+# NoteDrop state models
+
+Run from the repository root with Java and a local `tla2tools.jar`. Set
+`TLA2TOOLS_JAR` if the jar is outside the runner's search paths.
+
+    python3 .github/scripts/check_tla.py specs
+    python3 .github/scripts/check_tla.py specs --coverage
+
+The second command matches CI. It passes `-coverage 1` to TLC and prints
+coverage at one-minute intervals and at completion. Each model runs in a
+temporary directory with its matching configuration. Check the action counts
+as well as the exit status. A terminal self-loop can produce no new states
+even when it ran. A zero execution count warrants investigation.
+
+| Model | What it checks |
+| --- | --- |
+| MessagePublication | Private staging, atomic linking and keyed retries. Payloads represent semantic fields after v2 and v3 comparison. |
+| SessionAndAttach | Session visibility, attachment prechecks and atomic fetch. A crash after an artifact write can leave an unreferenced file. |
+| ReadReceiptLifecycle | Receipt validation, a competing local creator before the first write, directory sync and independent readers. |
+| WaitAndSettle | Message fingerprints, warning retries, deadlines, interruption and partial results with two expected peers. Removing a receipt alone leaves the fingerprint unchanged. |
+| QuorumWait | Which expected peers remain readable after settling or timing out, including conflicts and concurrent acknowledgements. |
+| ReviewGateContract | Review generations, advisory findings, paginated evidence and selection of the newest matching trusted run, including forks. |
+
+The models explore bounded inputs from the paired `.cfg` files. Wait models
+start after acquiring the local claim and treat output as one terminal step.
+Subprocess tests cover actual locks and signals. The review model uses a
+one-event lifecycle page and synthetic run records. Python tests cover
+malformed API values. Local checks do not exercise live sync providers,
+GitHub or physical disk write caches.
+
+## Keeping models current
+
+Each `@sync-commit` identifies the implementation revision checked against
+the model. Each `@covers` names one repository-relative source path.
+Compare those files against the recorded revision, check each line reference
+against its surrounding function, and update transitions and invariants
+together. Run both test suites and TLC with coverage before recording a new
+implementation SHA. Keep the source commit separate from the model update
+so its SHA is available when writing the header.

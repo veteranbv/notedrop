@@ -510,7 +510,9 @@ class MailboxTest(unittest.TestCase):
         self.assertEqual(len(snap.messages), 2)
         self.assertEqual([m["kind"] for m in snap.messages], ["question", "blocker"])
         # Wait must never acknowledge or create receipt state.
-        self.assertFalse(self.store.state_home.exists())
+        self.assertFalse(
+            (self.store.state_home / self.store.root_id / self.session / "bob").exists()
+        )
 
     def test_status_and_threads_compute_open_questions_and_highlights(self):
         q1 = self.send("First question?", sender="alice", to="bob", kind="question", subject="Q1")
@@ -1451,6 +1453,54 @@ class MailboxTest(unittest.TestCase):
         self.assertTrue(timed_out_p)
         self.assertEqual(snap_p.messages, [])
         self.assertLessEqual(scan_count, 8)
+
+    def test_cross_version_key_retry_requires_empty_meta(self):
+        record = self.send(key="same")
+        legacy = dict(record, v=2, ts=record["ts"] - 1)
+        del legacy["meta"]
+        for name in ("000-copy.json", "zzz-copy.json"):
+            path = self.write_record(legacy, name)
+            snap = self.store.scan(self.session)
+            self.assertEqual(snap.messages, [legacy])
+            self.assertFalse(snap.warnings)
+            self.assertEqual(self.send(key="same"), legacy)
+            self.assertEqual(json.loads(path.read_text()), legacy)
+        self.write_record(dict(record, meta={"phase": "new"}), "changed.json")
+        self.assertIn(record["id"], self.store.scan(self.session).conflicts)
+
+    def test_ack_racing_creator_and_partial_failure(self):
+        first, second = self.send()["id"], self.send("next")["id"]
+        receipts = self.store.state_home / self.store.root_id / self.session / "bob"
+        receipts.mkdir(parents=True)
+
+        def race(fd, name):
+            (receipts / name).write_bytes(b"" if name == first else b"invalid")
+            fs.touch_exclusive(fd, name)
+
+        with (
+            patch("notedrop.store.touch_exclusive", side_effect=race),
+            patch("notedrop.store.os.fsync", wraps=os.fsync) as sync,
+        ):
+            self.store.ack(self.session, "bob", [first])
+            sync.assert_called_once()
+            (receipts / first).unlink()
+            with self.assertRaises(Error) as caught:
+                self.store.ack(self.session, "bob", [first, second])
+            self.assertEqual(sync.call_count, 2)
+            self.assertIn(first, caught.exception.__notes__[0])
+            self.assertNotIn(second, caught.exception.__notes__[0])
+
+    def test_publish_temp_collision_preserves_other_writer(self):
+        name = "." + "a" * 32 + ".tmp"
+        temp = self.messages / name
+        temp.write_bytes(b"other")
+        with (
+            fs.directory(self.messages) as fd,
+            patch("notedrop.fs.secrets.token_hex", return_value="a" * 32),
+            self.assertRaises(Error),
+        ):
+            fs.publish(fd, "new.json", b"mine")
+        self.assertEqual(temp.read_bytes(), b"other")
 
     def test_scan_deduplicates_ts_only_duplicates_with_min_ts_and_conflicts_on_diffs(self):
         # Identical payload differing only in ts resolves deterministically to min(ts) regardless of order.
@@ -2464,7 +2514,7 @@ class MailboxTest(unittest.TestCase):
         )
         self.assertFalse(timed_out)
         self.assertEqual([m["id"] for m in snap.messages], [m_a["id"], m_b["id"]])
-        self.assertFalse(self.store.state_home.exists())
+        self.assertFalse((self.store.state_home / self.store.root_id / s1 / "coord").exists())
 
         # 2. Arrives over time; non-matching meta does not satisfy quorum.
         s2 = self.store.new("quorum-arrive", "test")
@@ -2495,7 +2545,7 @@ class MailboxTest(unittest.TestCase):
             )
         self.assertFalse(timed_out2)
         self.assertEqual({m["from"] for m in snap2.messages}, {"alice", "bob"})
-        self.assertFalse(self.store.state_home.exists())
+        self.assertFalse((self.store.state_home / self.store.root_id / s2 / "coord").exists())
 
         # 3. Conflict arriving during settle drops quorum and NEVER swallows the warning (exit 3).
         s3 = self.store.new("quorum-settle-conflict", "test")

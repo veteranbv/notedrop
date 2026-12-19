@@ -1,15 +1,18 @@
 ---- MODULE ReadReceiptLifecycle ----
+\* @sync-commit: 9832fa02ea7ebe6b0036ec28cb008bf5384ddb18
+\* @covers: notedrop/store.py
+\* @covers: notedrop/fs.py
 \* Fixed-design TLA+ model of notedrop read-receipt lifecycle.
 \* Fixes verified here:
-\* 1. Store.ack() (store.py:944-958):
+\* 1. Store._ack_with_snapshot() (notedrop/store.py:1430-1475):
 \*    - Pre-validate all existing receipt paths in `dict.fromkeys(message_ids)` via
 \*      `read_bytes(fd, mid, 0)` (ignoring FileNotFoundError) BEFORE creating any new
 \*      receipt file, eliminating partial mutations on deterministic invalid-receipt errors.
-\*    - Wrap receipt creation in `try: ... finally: if created_any: os.fsync(fd)` so
+\*    - Wrap receipt creation in `try: ... finally: os.fsync(fd)` so
 \*      any partial write created before an unexpected error is still fsynced.
-\* 2. Store.ack_matching() (`ack --all`, store.py:961-985):
-\*    - Identify invalid-receipt IDs during `_read_receipt_ids`, keep their warnings,
-\*      and exclude them from the batch passed to `ack()` so one corrupt receipt does
+\* 2. Store.ack_matching() (`ack --all`, notedrop/store.py:1486-1512):
+\*    - Identify invalid-receipt IDs during `_read_receipt_state`, keep their warnings,
+\*      and exclude them from the batch passed to `_ack_with_snapshot()` so one corrupt receipt does
 \*      not permanently wedge `ack --all` for other valid unread messages (while explicit
 \*      `ack <corrupt_id>` still fails closed with exit 2).
 
@@ -114,6 +117,15 @@ AckPreValidateReceipts ==
     /\ UNCHANGED <<msgDisk, receiptA, receiptB, ackMode, ackTargets, ackCreatedAny,
                    inboxPc, inboxValidSnap, inboxUnread, inboxWroteReceipt>>
 
+\* Another local process wins O_EXCL after validation but has not synced.
+ConcurrentLocalCreate ==
+    /\ ackPc = "prevalidated"
+    /\ "m1" \in ackTargets
+    /\ receiptA["m1"] = "absent"
+    /\ receiptA' = [receiptA EXCEPT !["m1"] = "empty_unfsynced"]
+    /\ UNCHANGED <<msgDisk, receiptB, ackMode, ackPc, ackTargets, ackCreatedAny,
+                   ackOutcome, inboxPc, inboxValidSnap, inboxUnread, inboxWroteReceipt>>
+
 AckWriteFirst ==
     /\ ackPc = "prevalidated"
     /\ IF "m1" \in ackTargets THEN
@@ -210,6 +222,7 @@ Next ==
     \/ AckAllScanInbox
     \/ AckScanEligible
     \/ AckPreValidateReceipts
+    \/ ConcurrentLocalCreate
     \/ AckWriteFirst
     \/ AckWriteSecondAndFsync
     \/ AckCrash
@@ -218,6 +231,9 @@ Next ==
     \/ (\E m \in Msgs : SyncConflict(m))
     \/ (\E m \in Msgs : MachineBAck(m))
     \/ Terminated
+
+SuccessfulBatchSynced ==
+    ackOutcome = "ok" => \A m \in ackTargets : receiptA[m] = "empty_fsynced"
 
 InboxNeverAcknowledges ==
     ~inboxWroteReceipt

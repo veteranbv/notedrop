@@ -94,8 +94,10 @@ names not ending in `.json` are ignored.
 Readers inspect all other `.json` files, including provider-renamed copies.
 Identical validated records with one ID (including retries that match on every
 field except `ts`) appear once, deduplicated deterministically by keeping the
-earliest `ts`. If records disagree on schema version or any field other than
-`ts` under the same ID, that ID is excluded and a diagnostic listing the
+earliest `ts`. A v2 record compares equal to an otherwise identical v3
+record with empty `meta`. Both files retain their original schema. Any other
+disagreement on schema version or a field other than
+`ts` under the same ID excludes that ID. A diagnostic listing the
 conflicting filenames is emitted. Invalid
 files remain untouched and are retried on the next invocation. A snapshot
 with skipped records returns exit code 3 while retaining valid output.
@@ -143,6 +145,9 @@ deduplicate them deterministically by earliest `ts`. If the key was reused for
 different content or refers to a conflicted ID, the CLI fails with exit code
 `2`.
 
+A crash or conflicting publication after attachment publication can leave
+unreferenced immutable artifacts. Retrying identical content can reuse them.
+
 Directory descriptors and `O_NOFOLLOW` prevent following symlinks beneath
 configured data and state roots. Regular-file checks and nonblocking opens
 also avoid treating devices or FIFOs as messages. Configured roots themselves
@@ -171,10 +176,23 @@ Receipt paths must not be symlinks. Invalid receipts produce diagnostics and
 leave the corresponding message unread. `ack` validates every requested ID
 against valid, locally available messages addressed to the selected reader.
 If a disk error interrupts a multi-ID ack, a subset may exist; retrying the
-same IDs is safe.
+same IDs is safe. On a partial batch error, stderr lists receipts written or
+verified before failure. If directory sync fails, durability is uncertain.
 
 `inbox`, `wait`, `tail`, `show`, `reply`, `status`, `brief`, `threads`, `tree`,
-`search`, `doctor`, and `export` do not acknowledge. Reads do not create state.
+`search`, `doctor`, and `export` do not acknowledge.
+Only `wait` needs local coordination state. It takes a nonblocking exclusive
+lock on `<state_home>/<root_id>/<session>/.claims/<alias>/` while waiting.
+A second waiter with the same local identity exits 2. Empty directories
+remain after exit, but the lock releases on close or process death. `join`
+checks active waits, local receipt directories and message participants
+without reserving the alias. Warnings are advisory. Separate state roots
+and other machines cannot see the lock. Use distinct aliases for each agent.
+
+Wait polls message files. External receipt changes alone do not trigger a
+rescan until another message change or the final timeout check. Once wait
+starts emitting its result, interruption cannot change the selected exit code.
+
 Changing the local data-root path or local state directory creates a separate
 reader namespace, so messages can appear unread again. Sync only the data
 tree, not the state tree. The CLI rejects state at or beneath the data root;

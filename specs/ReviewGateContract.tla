@@ -1,21 +1,25 @@
 ---- MODULE ReviewGateContract ----
+\* @sync-commit: 9832fa02ea7ebe6b0036ec28cb008bf5384ddb18
+\* @covers: .github/scripts/review_contract.py
+\* @covers: .github/workflows/review-gate-retrigger.yml
+\* @covers: .github/workflows/review-gate-trusted.yml
 \* Fixed-design TLA+ model of notedrop's exact-version Codex review gate and retrigger workflows.
 \* Fixes verified here:
-\* 1. review_contract.py:610-624, 730-738 (AdvisorySecurityNeverBypassed):
+\* 1. .github/scripts/review_contract.py:637-654, .github/scripts/review_contract.py:830-844 (AdvisorySecurityNeverBypassed):
 \*    Run `_head_summary_blocking` for advisory `security_review` whenever `completed is None`
 \*    (covering `not_requested` on exempt PRs and `stale` after a newer `@codex review`),
 \*    blocking on unknown status, literal `has_unresolved_findings: true`, or unverified
 \*    `has_unresolved_findings: null` (without explicit clean receipt + security marker).
-\* 2. review-gate-retrigger.yml:89-114 (NoDroppedRetriggerWhenQualified & NoInFlightRetriggerDrop):
+\* 2. .github/workflows/review-gate-retrigger.yml:80-139 (NoDroppedRetriggerWhenQualified & NoInFlightRetriggerDrop):
 \*    - Select the latest trusted run for `head_sha` when multiple runs exist (force-push-back),
 \*      instead of hard-failing with exit 1.
 \*    - Wait/poll until an in-flight `review-gate` run completes instead of skipping; if it
 \*      finished with `conclusion != success` (e.g., read stale pre-edit snapshot), trigger rerun!
-\* 3. review_contract.py:683-694 (EditedRequestRecoverable):
+\* 3. .github/scripts/review_contract.py:781-793 (EditedRequestRecoverable):
 \*    Block on `request_edited` only when no strictly newer unedited owner request for the
 \*    same head/generation supersedes the edited comment (requiring a fresh completion +
 \*    receipt strictly after that newer unedited request).
-\* 4. review_contract.py (SEC-09, ExternalOrContractDocNeverExempt):
+\* 4. .github/scripts/review_contract.py:709-723 (SEC-09, ExternalOrContractDocNeverExempt):
 \*    `docs_only` applies only when the PR author is the repository owner AND every changed
 \*    file is a non-contract Markdown file under `docs/*.md` (never external/fork PRs and
 \*    never README.md, AGENTS.md, or contract/hook docs).
@@ -24,6 +28,23 @@ EXTENDS Naturals, FiniteSets
 
 CONSTANTS
     MaxTime
+
+\* Final paginated evidence check, .github/scripts/review_contract.py:1033-1045.
+\* Unrelated events increase totalCount only. The expected lifecycle has one event.
+StablePage(filteredCount, latestMatches, identityMatches) ==
+    /\ filteredCount \in Nat
+    /\ filteredCount = 1
+    /\ latestMatches /\ identityMatches
+
+\* Fork title from .github/workflows/review-gate-trusted.yml:2.
+\* Runs already filtered by head and event, .github/workflows/review-gate-retrigger.yml:80-96.
+MatchesPR(run) ==
+    \/ 1 \in run.prs
+    \/ (run.target /\ run.prs = {} /\ run.title = "review-gate-trusted #1")
+
+Newest(runs) ==
+    LET ids == {r.id : r \in {run \in runs : MatchesPR(run)}} IN
+    {i \in ids : \A j \in ids : j <= i}
 
 Shas == {"H1", "H2"}
 
@@ -64,6 +85,21 @@ vars == <<now, prOpen, prDraft, prAuthor, changeKind, headSha, baseVersion, epoc
           secStatus, secSha, secCompletedAt, secUnresolved,
           gateState, gateRunCount, retriggerPending, retriggerDropped,
           inFlightRetriggerDropped, pushedBackFromH1>>
+
+\* Include a newer unrelated fork run, even when the head SHA matches.
+Runs ==
+    LET current == [id |-> gateRunCount, prs |-> IF prAuthor = "external" THEN {} ELSE {1},
+                    target |-> TRUE, title |-> "review-gate-trusted #1"]
+        other == [current EXCEPT !.id = 3, !.prs = {}, !.title = "review-gate-trusted #2"]
+        prior == IF gateRunCount = 2 THEN {[current EXCEPT !.id = 1]} ELSE {}
+    IN prior \cup {current, other}
+
+PaginationAndForkIsolation ==
+    /\ Newest(Runs) = {gateRunCount}
+    /\ StablePage(1, TRUE, TRUE)
+    /\ ~StablePage(2, TRUE, TRUE)
+    /\ ~StablePage(1, FALSE, TRUE)
+    /\ ~StablePage(1, TRUE, FALSE)
 
 Exemption ==
     IF prAuthor = "owner" /\ changeKind = "non_contract_doc"
@@ -312,6 +348,7 @@ CodexUpdateSecuritySummary(st, unres) ==
     /\ (st = "unknown" => unres = "none")
     /\ (st = "completed" => unres \in {"false", "true", "null_unverified", "null_clean"})
     /\ now' = now + 1
+    /\ retriggerPending' = TRUE
     /\ secStatus' = st
     /\ secSha' = headSha
     /\ secCompletedAt' = now + 1
@@ -319,7 +356,7 @@ CodexUpdateSecuritySummary(st, unres) ==
     /\ UNCHANGED <<prOpen, prDraft, prAuthor, changeKind, headSha, baseVersion, epoch, unresolvedThreads,
                    reqTime, reqHead, editedReqTime, editedReqHead,
                    codeStatus, codeSha, codeCompletedAt, codeUnresolved, codeReceiptAt, codeReceiptSha,
-                   gateState, gateRunCount, retriggerPending, retriggerDropped,
+                   gateState, gateRunCount, retriggerDropped,
                    inFlightRetriggerDropped, pushedBackFromH1>>
 
 ResolveThreads ==
@@ -333,6 +370,7 @@ ResolveThreads ==
                    inFlightRetriggerDropped, pushedBackFromH1>>
 
 RunRetrigger ==
+    /\ Newest(Runs) = {gateRunCount}
     /\ retriggerPending
     /\ gateState \in {"completed_fail", "completed_pass"}
     /\ retriggerPending' = FALSE
@@ -357,9 +395,10 @@ GateSnapshotStale ==
                    gateRunCount, retriggerPending, retriggerDropped,
                    inFlightRetriggerDropped, pushedBackFromH1>>
 
-GateFinish ==
+GateFinish(filteredCount, latestMatches) ==
     /\ gateState \in {"running_stale", "running_fresh"}
-    /\ gateState' = IF gateState = "running_stale" THEN "completed_fail"
+    /\ gateState' = IF ~StablePage(filteredCount, latestMatches, gateState = "running_fresh")
+                    THEN "completed_fail"
                     ELSE IF Qualified THEN "completed_pass"
                     ELSE "completed_fail"
     /\ UNCHANGED <<now, prOpen, prDraft, prAuthor, changeKind, headSha, baseVersion, epoch, unresolvedThreads,
@@ -390,7 +429,7 @@ Next ==
     \/ ResolveThreads
     \/ RunRetrigger
     \/ GateSnapshotStale
-    \/ GateFinish
+    \/ (\E count \in {1, 2}, latest \in BOOLEAN : GateFinish(count, latest))
     \/ Terminated
 
 GenerationResetInvalidatesOldReview ==

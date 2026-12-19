@@ -1681,7 +1681,7 @@ def run(args):
             peers_list = _parse_peers(args.peers)
         else:
             peers_list = [alias(required(config, "alias"))]
-        store.metadata(session)
+        alias_warnings = store.join_warnings(session, peers_list)
         session_md_ok, agents_md_ok, doc_warnings = _check_session_docs(store, session)
         entries = [
             {
@@ -1709,7 +1709,7 @@ def run(args):
             print("\n---\n\n".join(entry["prompt"].rstrip("\n") for entry in entries))
         else:
             print(entries[0]["prompt"], end="")
-        emit_warnings(doc_warnings)
+        emit_warnings(doc_warnings + alias_warnings)
         return 0
     if args.command == "show":
         checked(args.message_id, ID, "message ID")
@@ -1895,6 +1895,8 @@ def run(args):
             meta=parse_meta_args(args.meta),
             expect=expect_list,
         )
+        # Commit to the observed result before writing any part of it.
+        _finish_signals()
         if timed_out:
             if expect_list is not None:
                 expect_set = set(expect_list)
@@ -1982,40 +1984,51 @@ class _Terminated(BaseException):
     pass
 
 
+def _finish_signals():
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            if signal.getsignal(sig) is _interrupt:
+                signal.signal(sig, signal.SIG_IGN)
+
+
+def _interrupt(signum, _frame):
+    _finish_signals()
+    if signum == signal.SIGINT:
+        raise KeyboardInterrupt
+    raise _Terminated()
+
+
 def main(argv=None):
     if sys.version_info < (3, 11):
         print("notedrop requires Python 3.11+", file=sys.stderr)
         return 2
-    previous_sigterm = None
-    install_sigterm = (
-        hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread()
-    )
-
-    def _handle_sigterm(_signum, _frame):
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        raise _Terminated()
-
+    previous = {}
     try:
-        if install_sigterm:
-            previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                if signal.getsignal(sig) != signal.SIG_IGN:
+                    previous[sig] = signal.signal(sig, _interrupt)
         try:
             args = parser().parse_args(argv)
             return run(args)
         except (Error, OSError, UnicodeError) as exc:
-            if previous_sigterm is not None:
-                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            _finish_signals()
             print(f"notedrop: {safe_inline(exc)}", file=sys.stderr)
+            for note in getattr(exc, "__notes__", ()):
+                print(f"notedrop: {safe_inline(note)}", file=sys.stderr)
             return 2
-        except KeyboardInterrupt:
-            if previous_sigterm is not None:
-                signal.signal(signal.SIGTERM, signal.SIG_IGN)
-            print(
-                "notedrop: interrupted; inspect local messages before retrying a send",
-                file=sys.stderr,
-            )
-            return 130
+    except KeyboardInterrupt:
+        _finish_signals()
+        print(
+            "notedrop: interrupted; inspect local messages before retrying a send",
+            file=sys.stderr,
+        )
+        return 130
     except _Terminated:
         return 143
     finally:
-        if previous_sigterm is not None:
-            signal.signal(signal.SIGTERM, previous_sigterm)
+        # Entrypoints still have stream flushing and interpreter shutdown ahead.
+        # Embedded main(argv) callers regain their original handlers.
+        for sig, handler in previous.items():
+            if argv is not None or signal.getsignal(sig) is _interrupt:
+                signal.signal(sig, handler)

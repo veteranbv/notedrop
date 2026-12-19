@@ -132,6 +132,11 @@ class CheckTlaTest(unittest.TestCase):
             ) -> subprocess.CompletedProcess[str]:
                 return subprocess.CompletedProcess(cmd, 0, stdout="unexpected output", stderr="")
 
+            self.assertNotIn("-coverage", seen_cmd)
+            seen_cmd.clear()
+            run_spec(spec, jar=jar, java="/usr/bin/java", runner=ok_runner, coverage=True)
+            self.assertEqual(seen_cmd[seen_cmd.index("-coverage") + 1], "1")
+
             bad_marker = run_spec(spec, jar=jar, java="/usr/bin/java", runner=missing_marker_runner)
             self.assertFalse(bad_marker.passed)
             self.assertIn("success marker", bad_marker.error or "")

@@ -177,7 +177,12 @@ class StructuralAndSecurityInvariantTest(unittest.TestCase):
                 f"Forbidden core module import in {path.relative_to(REPO)}: {sorted(forbidden)}",
             )
 
-    def test_every_non_ack_subcommand_leaves_state_home_untouched(self) -> None:
+    def _wait_state(self, session):
+        root = hashlib.sha256(os.fsencode(self.home.resolve())).hexdigest()
+        claim = Path(root, session, ".claims", "bob")
+        return {str(path): ("dir", None) for path in (claim, *claim.parents) if path != Path(".")}
+
+    def test_every_non_ack_subcommand_leaves_receipts_untouched(self) -> None:
         actual_commands = set(cli.parser()._cmd_parsers)
         self.assertEqual(
             actual_commands,
@@ -360,13 +365,16 @@ class StructuralAndSecurityInvariantTest(unittest.TestCase):
         }
         self.assertEqual(set(invocations), NON_ACK_COMMANDS)
 
+        expected_state = {}
         for name in sorted(NON_ACK_COMMANDS):
             with self.subTest(command=name):
                 code, _out, err = self._run_cli(invocations[name])
                 self.assertEqual(code, 0, f"{name} failed: {err}")
+                if name == "wait":
+                    expected_state = self._wait_state(session)
                 self.assertEqual(
                     _tree_snapshot(self.state_home),
-                    {},
+                    expected_state,
                     f"Non-ack command {name!r} mutated NOTEDROP_STATE_HOME",
                 )
 
@@ -565,6 +573,7 @@ class StructuralAndSecurityInvariantTest(unittest.TestCase):
         legacy_before = _published_inodes(session_dir)
         fetch_out = self.root / "legacy-fetched.txt"
 
+        expected_state = {}
         for argv, expected_code in (
             (["--home", home_arg, "--session", session, "--as", "bob", "inbox", "--json"], 0),
             (
@@ -660,7 +669,11 @@ class StructuralAndSecurityInvariantTest(unittest.TestCase):
         ):
             code, _out, err = self._run_cli(argv)
             self.assertEqual(code, expected_code, f"Command {argv} failed: {err}")
-            self.assertEqual(_tree_snapshot(self.state_home), {}, f"State mutated by {argv}")
+            if "wait" in argv:
+                expected_state = self._wait_state(session)
+            self.assertEqual(
+                _tree_snapshot(self.state_home), expected_state, f"State mutated by {argv}"
+            )
             current = _published_inodes(session_dir)
             for rel, prev in legacy_before.items():
                 self.assertEqual(
