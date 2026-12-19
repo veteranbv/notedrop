@@ -264,6 +264,80 @@ class CheckTlaTest(unittest.TestCase):
             ),
         )
 
+    def test_parse_coverage_comma_formatted_counts(self) -> None:
+        output = (
+            "TLC2 Version 2026.12.15.015602 (rev: 5e4bb0c)\n"
+            f"{SUCCESS_MARKER}\n"
+            "The coverage statistics at 2026-12-19 12:03:58\n"
+            "<Init line 10, col 1 to line 10, col 4 of module LargeSpec>: 1,234:1,234\n"
+            "<Publish line 25, col 1 to line 25, col 7 of module LargeSpec (25 1 25 40)>: "
+            "12,345:1,234,567\n"
+            "<Terminated line 90, col 1 to line 90, col 10 of module LargeSpec>: 0:45,678\n"
+            "<Unused line 95, col 1 to line 95, col 6 of module LargeSpec>: 0:0\n"
+            "<Malformed line 99, col 1 to line 99, col 9 of module LargeSpec>: 1,,2:3\n"
+            "End of statistics.\n"
+        )
+        complete, actions, dead = parse_coverage(output)
+        self.assertTrue(complete)
+        self.assertEqual(dead, ("Unused",))
+        self.assertEqual(
+            actions,
+            (
+                ActionCoverage("Init", "LargeSpec", 10, 1234, 1234),
+                ActionCoverage("Publish", "LargeSpec", 25, 12345, 1234567),
+                ActionCoverage("Terminated", "LargeSpec", 90, 0, 45678),
+                ActionCoverage("Unused", "LargeSpec", 95, 0, 0),
+            ),
+        )
+
+    def test_run_spec_parses_comma_formatted_stats_and_coverage(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            spec = SpecPair(tla=root / "Large.tla", cfg=root / "Large.cfg")
+            spec.tla.write_text("---- MODULE Large ----\n====\n", encoding="utf-8")
+            spec.cfg.write_text("INIT Init\n", encoding="utf-8")
+            jar = root / "tla2tools.jar"
+            jar.write_bytes(b"jar")
+
+            stdout = (
+                f"{SUCCESS_MARKER}\n"
+                "The coverage statistics at 2026-12-19 12:03:58\n"
+                "<Init line 10, col 1 to line 10, col 4 of module Large>: 1,000:1,000\n"
+                "<Step line 20, col 1 to line 20, col 4 of module Large (20 1 20 30)>: "
+                "88,012:1,233,567\n"
+                "<Terminated line 30, col 1 to line 30, col 10 of module Large>: 0:12,345\n"
+                "End of statistics.\n"
+                "1,234,567 states generated, 89,012 distinct states found, 0 states left on queue.\n"
+                "The depth of the complete state graph search is 1,024.\n"
+            )
+
+            def comma_runner(
+                cmd: list[str], timeout: int, cwd: Path
+            ) -> subprocess.CompletedProcess[str]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+
+            result = run_spec(
+                spec,
+                jar=jar,
+                java="/usr/bin/java",
+                coverage=True,
+                fail_on_dead_actions=True,
+                runner=comma_runner,
+            )
+            self.assertTrue(result.passed)
+            self.assertEqual(result.states_generated, 1234567)
+            self.assertEqual(result.distinct_states, 89012)
+            self.assertEqual(result.depth, 1024)
+            self.assertEqual(result.dead_actions, ())
+            self.assertEqual(
+                result.actions,
+                (
+                    ActionCoverage("Init", "Large", 10, 1000, 1000),
+                    ActionCoverage("Step", "Large", 20, 88012, 1233567),
+                    ActionCoverage("Terminated", "Large", 30, 0, 12345),
+                ),
+            )
+
     def test_parse_coverage_selects_final_block_and_detects_truncation(self) -> None:
         multi_block = (
             "The coverage statistics at 2026-12-19 10:00:00\n"

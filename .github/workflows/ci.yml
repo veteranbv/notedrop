@@ -2,6 +2,8 @@ name: CI
 
 on:
   pull_request:
+  schedule:
+    - cron: '37 11 * * 1'
   workflow_dispatch:
 
 permissions: {}
@@ -106,6 +108,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: Lint and check Python formatting
         env:
@@ -126,6 +129,18 @@ jobs:
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
       - name: Check immutable action references and privileged triggers
         run: python3 .github/scripts/check_workflow_pinning.py
+      - name: Check TLA+ spec drift
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "pull_request" && -n "${PR_BASE_SHA}" ]]; then
+            python3 .github/scripts/check_spec_drift.py --repo . --strict --pr-base "${PR_BASE_SHA}" --format text
+          else
+            python3 .github/scripts/check_spec_drift.py --repo . --strict --format text
+          fi
       - name: Model-check TLA+ specifications with TLC
         env:
           TLA2TOOLS_VERSION: '1.7.4'
