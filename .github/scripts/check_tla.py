@@ -143,6 +143,7 @@ def run_spec(
     jar: Path,
     java: str,
     timeout: int = DEFAULT_TIMEOUT,
+    coverage: bool = False,
     runner: CommandRunner = _default_runner,
 ) -> SpecResult:
     """Model-check one TLA+ specification and require both exit 0 and success marker."""
@@ -169,6 +170,7 @@ def run_spec(
             str(metadir),
             "-workers",
             "auto",
+            *(["-coverage", "1"] if coverage else []),
             "-config",
             spec.cfg.name,
             spec.tla.name,
@@ -222,6 +224,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=DEFAULT_TIMEOUT,
         help=f"Per-spec timeout in seconds (default: {DEFAULT_TIMEOUT})",
     )
+    parser.add_argument(
+        "--coverage",
+        action="store_true",
+        help="Print TLC coverage at one-minute intervals and completion",
+    )
     args = parser.parse_args(argv)
     if args.timeout <= 0:
         print("timeout must be a positive integer", file=sys.stderr)
@@ -236,7 +243,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     failures: list[SpecResult] = []
     for spec in specs:
-        result = run_spec(spec, jar=jar, java=java, timeout=args.timeout)
+        result = run_spec(spec, jar=jar, java=java, timeout=args.timeout, coverage=args.coverage)
+        if args.coverage and result.passed:
+            print(result.output)
         stats = (
             f"states={result.states_generated} distinct={result.distinct_states} "
             f"depth={result.depth}"

@@ -1,12 +1,17 @@
 ---- MODULE WaitAndSettle ----
+\* @sync-commit 9832fa02ea7ebe6b0036ec28cb008bf5384ddb18
+\* @covers notedrop/store.py
+\* @covers notedrop/cli.py
+\* The two readable files stand for different expected peers after filtering.
+\* Terminal states commit the result before output (notedrop/cli.py:1898-1924).
 \* Fixed-design TLA+ model of notedrop `wait` (exit codes 0/3/4/130/143).
 \* Fixes verified here:
-\* 1. store.py:896-899 (MsgSettleInbox): when result.messages becomes empty during
+\* 1. notedrop/store.py:1368-1375 (MsgSettleInbox): when result.messages becomes empty during
 \*    message settle (concurrent ack or conflict copy arriving for m1), do NOT
 \*    blindly execute `known_warnings.update(result.warnings)`. Fall through to
 \*    the new-warning check so newly arrived conflicts / malformed files settle
 \*    and wake `wait` with exit code 3 instead of being swallowed forever.
-\* 2. store.py:904-910 (WarnSettleTruncatedByDeadline): if remaining < settle_window,
+\* 2. notedrop/store.py:1387-1393 (WarnSettleTruncatedByDeadline): if remaining < settle_window,
 \*    sleep remaining and invoke `_final_timeout_check()` (exit 0 or exit 4 timeout),
 \*    never returning premature exit 3 after an incomplete settle window.
 
@@ -18,6 +23,7 @@ CONSTANTS
 Warnings == {"W_conflict_m1", "W_bad"}
 
 VARIABLES
+    expectBoth,
     m1,
     badFile,
     dirVersion,
@@ -33,7 +39,7 @@ VARIABLES
     deliveredMsg,
     waitWroteReceipt
 
-vars == <<m1, badFile, dirVersion, pc, fp, knownWarnings, initialWarnings,
+vars == <<expectBoth, m1, badFile, dirVersion, pc, fp, knownWarnings, initialWarnings,
           attempt, hasDeadline, deadlinePassed, settleTruncated, exitCode,
           deliveredMsg, waitWroteReceipt>>
 
@@ -54,11 +60,16 @@ PC == {
 InboxHasMsg ==
     m1 = "valid_unread" \/ badFile = "healed_unread"
 
+Ready ==
+    IF expectBoth THEN m1 = "valid_unread" /\ badFile = "healed_unread"
+    ELSE InboxHasMsg
+
 InboxWarnings ==
     (IF m1 = "conflicted" THEN {"W_conflict_m1"} ELSE {})
     \cup (IF badFile \in {"partial_transient", "malformed_persistent"} THEN {"W_bad"} ELSE {})
 
 TypeOK ==
+    /\ expectBoth \in BOOLEAN
     /\ m1 \in {"absent", "valid_unread", "valid_acked", "conflicted"}
     /\ badFile \in {"absent", "partial_transient", "malformed_persistent", "healed_unread"}
     /\ dirVersion \in 0..MaxDirVer
@@ -75,6 +86,7 @@ TypeOK ==
     /\ waitWroteReceipt \in BOOLEAN
 
 Init ==
+    /\ expectBoth \in BOOLEAN
     /\ m1 \in {"absent", "valid_acked"}
     /\ badFile = "absent"
     /\ dirVersion = 0
@@ -94,13 +106,13 @@ BaselineFP ==
     /\ pc = "init_fp"
     /\ fp' = dirVersion
     /\ pc' = "init_inbox"
-    /\ UNCHANGED <<m1, badFile, dirVersion, knownWarnings, initialWarnings, attempt,
+    /\ UNCHANGED <<expectBoth, m1, badFile, dirVersion, knownWarnings, initialWarnings, attempt,
                    hasDeadline, deadlinePassed, settleTruncated, exitCode,
                    deliveredMsg, waitWroteReceipt>>
 
 InitialInbox ==
     /\ pc = "init_inbox"
-    /\ IF InboxHasMsg THEN
+    /\ IF Ready THEN
            /\ pc' = "done"
            /\ exitCode' = 0
            /\ deliveredMsg' = TRUE
@@ -110,21 +122,21 @@ InitialInbox ==
            /\ knownWarnings' = InboxWarnings
            /\ initialWarnings' = InboxWarnings
            /\ UNCHANGED <<exitCode, deliveredMsg>>
-    /\ UNCHANGED <<m1, badFile, dirVersion, fp, attempt, hasDeadline,
+    /\ UNCHANGED <<expectBoth, m1, badFile, dirVersion, fp, attempt, hasDeadline,
                    deadlinePassed, settleTruncated, waitWroteReceipt>>
 
 LoopTimeout ==
     /\ pc = "loop"
     /\ hasDeadline
     /\ deadlinePassed
-    /\ IF InboxHasMsg THEN
+    /\ IF Ready THEN
            /\ exitCode' = 0
            /\ deliveredMsg' = TRUE
        ELSE
            /\ exitCode' = 4
-           /\ deliveredMsg' = FALSE
+           /\ deliveredMsg' = InboxHasMsg
     /\ pc' = "done"
-    /\ UNCHANGED <<m1, badFile, dirVersion, fp, knownWarnings, initialWarnings,
+    /\ UNCHANGED <<expectBoth, m1, badFile, dirVersion, fp, knownWarnings, initialWarnings,
                    attempt, hasDeadline, deadlinePassed, settleTruncated,
                    waitWroteReceipt>>
 
@@ -133,7 +145,7 @@ LoopPollUnchanged ==
     /\ ~(hasDeadline /\ deadlinePassed)
     /\ dirVersion = fp
     /\ deadlinePassed' \in (IF hasDeadline THEN {FALSE, TRUE} ELSE {FALSE})
-    /\ UNCHANGED <<m1, badFile, dirVersion, pc, fp, knownWarnings, initialWarnings,
+    /\ UNCHANGED <<expectBoth, m1, badFile, dirVersion, pc, fp, knownWarnings, initialWarnings,
                    attempt, hasDeadline, settleTruncated, exitCode, deliveredMsg,
                    waitWroteReceipt>>
 
@@ -145,13 +157,13 @@ LoopPollChanged ==
     /\ attempt' = 0
     /\ settleTruncated' = FALSE
     /\ pc' = "scan_attempt"
-    /\ UNCHANGED <<m1, badFile, dirVersion, knownWarnings, initialWarnings,
+    /\ UNCHANGED <<expectBoth, m1, badFile, dirVersion, knownWarnings, initialWarnings,
                    hasDeadline, deadlinePassed, exitCode, deliveredMsg,
                    waitWroteReceipt>>
 
 ScanAttempt ==
     /\ pc = "scan_attempt"
-    /\ IF InboxHasMsg THEN
+    /\ IF Ready THEN
            /\ pc' = "msg_settling"
            /\ UNCHANGED <<exitCode, deliveredMsg>>
        ELSE IF (InboxWarnings \ knownWarnings) = {} THEN
@@ -160,7 +172,7 @@ ScanAttempt ==
        ELSE
            /\ pc' = "warn_settling"
            /\ UNCHANGED <<exitCode, deliveredMsg>>
-    /\ UNCHANGED <<m1, badFile, dirVersion, fp, knownWarnings, initialWarnings,
+    /\ UNCHANGED <<expectBoth, m1, badFile, dirVersion, fp, knownWarnings, initialWarnings,
                    attempt, hasDeadline, deadlinePassed, settleTruncated,
                    waitWroteReceipt>>
 
@@ -168,7 +180,7 @@ MsgSettleSleepDone ==
     /\ pc = "msg_settling"
     /\ deadlinePassed' \in (IF hasDeadline THEN {deadlinePassed, TRUE} ELSE {FALSE})
     /\ pc' = "msg_settle_fp"
-    /\ UNCHANGED <<m1, badFile, dirVersion, fp, knownWarnings, initialWarnings,
+    /\ UNCHANGED <<expectBoth, m1, badFile, dirVersion, fp, knownWarnings, initialWarnings,
                    attempt, hasDeadline, settleTruncated, exitCode, deliveredMsg,
                    waitWroteReceipt>>
 
@@ -176,14 +188,14 @@ MsgSettleFP ==
     /\ pc = "msg_settle_fp"
     /\ fp' = dirVersion
     /\ pc' = "msg_settle_inbox"
-    /\ UNCHANGED <<m1, badFile, dirVersion, knownWarnings, initialWarnings, attempt,
+    /\ UNCHANGED <<expectBoth, m1, badFile, dirVersion, knownWarnings, initialWarnings, attempt,
                    hasDeadline, deadlinePassed, settleTruncated, exitCode,
                    deliveredMsg, waitWroteReceipt>>
 
-\* FIXED store.py:896-899: do NOT swallow new warnings into known_warnings!
+\* FIXED notedrop/store.py:1368-1375: do NOT swallow new warnings into known_warnings!
 MsgSettleInbox ==
     /\ pc = "msg_settle_inbox"
-    /\ IF InboxHasMsg THEN
+    /\ IF Ready THEN
            /\ pc' = "done"
            /\ exitCode' = 0
            /\ deliveredMsg' = TRUE
@@ -193,7 +205,7 @@ MsgSettleInbox ==
        ELSE
            /\ pc' = "warn_settling"
            /\ UNCHANGED <<exitCode, deliveredMsg>>
-    /\ UNCHANGED <<m1, badFile, dirVersion, fp, knownWarnings, initialWarnings,
+    /\ UNCHANGED <<expectBoth, m1, badFile, dirVersion, fp, knownWarnings, initialWarnings,
                    attempt, hasDeadline, deadlinePassed, settleTruncated,
                    waitWroteReceipt>>
 
@@ -201,14 +213,14 @@ WarnSettleImmediateTimeout ==
     /\ pc = "warn_settling"
     /\ hasDeadline
     /\ deadlinePassed
-    /\ IF InboxHasMsg THEN
+    /\ IF Ready THEN
            /\ exitCode' = 0
            /\ deliveredMsg' = TRUE
        ELSE
            /\ exitCode' = 4
-           /\ deliveredMsg' = FALSE
+           /\ deliveredMsg' = InboxHasMsg
     /\ pc' = "done"
-    /\ UNCHANGED <<m1, badFile, dirVersion, fp, knownWarnings, initialWarnings,
+    /\ UNCHANGED <<expectBoth, m1, badFile, dirVersion, fp, knownWarnings, initialWarnings,
                    attempt, hasDeadline, deadlinePassed, settleTruncated,
                    waitWroteReceipt>>
 
@@ -217,11 +229,11 @@ WarnSettleFullSleep ==
     /\ ~(hasDeadline /\ deadlinePassed)
     /\ settleTruncated' = FALSE
     /\ pc' = "warn_after_fp"
-    /\ UNCHANGED <<m1, badFile, dirVersion, fp, knownWarnings, initialWarnings,
+    /\ UNCHANGED <<expectBoth, m1, badFile, dirVersion, fp, knownWarnings, initialWarnings,
                    attempt, hasDeadline, deadlinePassed, exitCode, deliveredMsg,
                    waitWroteReceipt>>
 
-\* FIXED store.py:904-910: if remaining < settle_window, sleep remaining and run
+\* FIXED notedrop/store.py:1387-1393: if remaining < settle_window, sleep remaining and run
 \* _final_timeout_check() (exit 0 if readable by deadline, else exit 4 timeout).
 WarnSettleTruncatedByDeadline ==
     /\ pc = "warn_settling"
@@ -229,14 +241,14 @@ WarnSettleTruncatedByDeadline ==
     /\ ~deadlinePassed
     /\ deadlinePassed' = TRUE
     /\ settleTruncated' = TRUE
-    /\ IF InboxHasMsg THEN
+    /\ IF Ready THEN
            /\ exitCode' = 0
            /\ deliveredMsg' = TRUE
        ELSE
            /\ exitCode' = 4
-           /\ deliveredMsg' = FALSE
+           /\ deliveredMsg' = InboxHasMsg
     /\ pc' = "done"
-    /\ UNCHANGED <<m1, badFile, dirVersion, fp, knownWarnings, initialWarnings,
+    /\ UNCHANGED <<expectBoth, m1, badFile, dirVersion, fp, knownWarnings, initialWarnings,
                    attempt, hasDeadline, waitWroteReceipt>>
 
 WarnAfterFP ==
@@ -252,13 +264,13 @@ WarnAfterFP ==
        ELSE
            /\ UNCHANGED <<fp, attempt>>
            /\ pc' = "warn_after_inbox"
-    /\ UNCHANGED <<m1, badFile, dirVersion, knownWarnings, initialWarnings,
+    /\ UNCHANGED <<expectBoth, m1, badFile, dirVersion, knownWarnings, initialWarnings,
                    hasDeadline, deadlinePassed, settleTruncated, exitCode,
                    deliveredMsg, waitWroteReceipt>>
 
 WarnAfterInbox ==
     /\ pc = "warn_after_inbox"
-    /\ IF InboxHasMsg THEN
+    /\ IF Ready THEN
            /\ pc' = "done"
            /\ exitCode' = 0
            /\ deliveredMsg' = TRUE
@@ -275,7 +287,7 @@ WarnAfterInbox ==
        ELSE
            /\ pc' = "loop"
            /\ UNCHANGED <<attempt, exitCode, deliveredMsg>>
-    /\ UNCHANGED <<m1, badFile, dirVersion, fp, knownWarnings, initialWarnings,
+    /\ UNCHANGED <<expectBoth, m1, badFile, dirVersion, fp, knownWarnings, initialWarnings,
                    hasDeadline, deadlinePassed, settleTruncated, waitWroteReceipt>>
 
 RecvSIGINT ==
@@ -283,7 +295,7 @@ RecvSIGINT ==
     /\ pc' = "done"
     /\ exitCode' = 130
     /\ deliveredMsg' = FALSE
-    /\ UNCHANGED <<m1, badFile, dirVersion, fp, knownWarnings, initialWarnings,
+    /\ UNCHANGED <<expectBoth, m1, badFile, dirVersion, fp, knownWarnings, initialWarnings,
                    attempt, hasDeadline, deadlinePassed, settleTruncated,
                    waitWroteReceipt>>
 
@@ -292,7 +304,7 @@ RecvSIGTERM ==
     /\ pc' = "done"
     /\ exitCode' = 143
     /\ deliveredMsg' = FALSE
-    /\ UNCHANGED <<m1, badFile, dirVersion, fp, knownWarnings, initialWarnings,
+    /\ UNCHANGED <<expectBoth, m1, badFile, dirVersion, fp, knownWarnings, initialWarnings,
                    attempt, hasDeadline, deadlinePassed, settleTruncated,
                    waitWroteReceipt>>
 
@@ -302,7 +314,7 @@ ArriveValidM1 ==
     /\ dirVersion < MaxDirVer
     /\ m1' = "valid_unread"
     /\ dirVersion' = dirVersion + 1
-    /\ UNCHANGED <<badFile, pc, fp, knownWarnings, initialWarnings, attempt,
+    /\ UNCHANGED <<expectBoth, badFile, pc, fp, knownWarnings, initialWarnings, attempt,
                    hasDeadline, deadlinePassed, settleTruncated, exitCode,
                    deliveredMsg, waitWroteReceipt>>
 
@@ -312,7 +324,7 @@ ArriveConflictM1 ==
     /\ dirVersion < MaxDirVer
     /\ m1' = "conflicted"
     /\ dirVersion' = dirVersion + 1
-    /\ UNCHANGED <<badFile, pc, fp, knownWarnings, initialWarnings, attempt,
+    /\ UNCHANGED <<expectBoth, badFile, pc, fp, knownWarnings, initialWarnings, attempt,
                    hasDeadline, deadlinePassed, settleTruncated, exitCode,
                    deliveredMsg, waitWroteReceipt>>
 
@@ -320,7 +332,16 @@ ConcurrentAckM1 ==
     /\ pc # "done"
     /\ m1 = "valid_unread"
     /\ m1' = "valid_acked"
-    /\ UNCHANGED <<badFile, dirVersion, pc, fp, knownWarnings, initialWarnings,
+    /\ UNCHANGED <<expectBoth, badFile, dirVersion, pc, fp, knownWarnings, initialWarnings,
+                   attempt, hasDeadline, deadlinePassed, settleTruncated,
+                   exitCode, deliveredMsg, waitWroteReceipt>>
+
+\* External receipt deletion leaves the message fingerprint unchanged.
+RemoveReceipt ==
+    /\ pc # "done"
+    /\ m1 = "valid_acked"
+    /\ m1' = "valid_unread"
+    /\ UNCHANGED <<expectBoth, badFile, dirVersion, pc, fp, knownWarnings, initialWarnings,
                    attempt, hasDeadline, deadlinePassed, settleTruncated,
                    exitCode, deliveredMsg, waitWroteReceipt>>
 
@@ -330,7 +351,7 @@ ArriveTransientBad ==
     /\ dirVersion < MaxDirVer
     /\ badFile' = "partial_transient"
     /\ dirVersion' = dirVersion + 1
-    /\ UNCHANGED <<m1, pc, fp, knownWarnings, initialWarnings, attempt,
+    /\ UNCHANGED <<expectBoth, m1, pc, fp, knownWarnings, initialWarnings, attempt,
                    hasDeadline, deadlinePassed, settleTruncated, exitCode,
                    deliveredMsg, waitWroteReceipt>>
 
@@ -340,7 +361,7 @@ HealTransientBad ==
     /\ dirVersion < MaxDirVer
     /\ badFile' = "healed_unread"
     /\ dirVersion' = dirVersion + 1
-    /\ UNCHANGED <<m1, pc, fp, knownWarnings, initialWarnings, attempt,
+    /\ UNCHANGED <<expectBoth, m1, pc, fp, knownWarnings, initialWarnings, attempt,
                    hasDeadline, deadlinePassed, settleTruncated, exitCode,
                    deliveredMsg, waitWroteReceipt>>
 
@@ -350,7 +371,7 @@ ArrivePersistentBad ==
     /\ dirVersion < MaxDirVer
     /\ badFile' = "malformed_persistent"
     /\ dirVersion' = dirVersion + 1
-    /\ UNCHANGED <<m1, pc, fp, knownWarnings, initialWarnings, attempt,
+    /\ UNCHANGED <<expectBoth, m1, pc, fp, knownWarnings, initialWarnings, attempt,
                    hasDeadline, deadlinePassed, settleTruncated, exitCode,
                    deliveredMsg, waitWroteReceipt>>
 
@@ -378,6 +399,7 @@ Next ==
     \/ ArriveValidM1
     \/ ArriveConflictM1
     \/ ConcurrentAckM1
+    \/ RemoveReceipt
     \/ ArriveTransientBad
     \/ HealTransientBad
     \/ ArrivePersistentBad
@@ -387,8 +409,9 @@ WaitNeverAcknowledges ==
     ~waitWroteReceipt
 
 ExitCodeMatchesDelivery ==
-    /\ (exitCode = 0 => deliveredMsg)
-    /\ (exitCode \in {3, 4, 130, 143} => ~deliveredMsg)
+    /\ (exitCode = 0 => (Ready /\ deliveredMsg))
+    /\ (exitCode = 4 => (~Ready /\ (deliveredMsg = InboxHasMsg)))
+    /\ (exitCode \in {3, 130, 143} => ~deliveredMsg)
 
 NoSwallowedNewWarning ==
     \A w \in Warnings : (w \in InboxWarnings /\ w \notin initialWarnings) => (w \notin knownWarnings)

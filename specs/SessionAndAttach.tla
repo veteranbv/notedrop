@@ -1,15 +1,19 @@
 ---- MODULE SessionAndAttach ----
+\* @sync-commit 9832fa02ea7ebe6b0036ec28cb008bf5384ddb18
+\* @covers notedrop/store.py
+\* @covers notedrop/fs.py
+\* @covers docs/protocol.md
 \* Fixed-design TLA+ model of notedrop session creation/sync, multi-artifact send --attach --key,
 \* and atomic temp-file fetch -o [--force].
 \* Fixes verified here:
-\* 1. Store.metadata() / Store.sessions() (store.py:463-500): verify `messages/` directory
+\* 1. Store.metadata() / Store.sessions() (notedrop/store.py:657-697): verify `messages/` directory
 \*    exists via `directory(..., "messages")` (O_DIRECTORY|O_NOFOLLOW) before accepting a
 \*    session as valid (matching docs/protocol.md:27-29).
-\* 2. Store.send_with_warnings() (store.py:617-686): BEFORE publishing any attachment,
+\* 2. Store.send_with_warnings() (notedrop/store.py:893-999): BEFORE publishing any attachment,
 \*    (a) verify `messages/` exists, (b) pre-check existing artifacts for digest conflicts,
 \*    and (c) if --key is set, check via non-following stat/read whether `<keyed_id>.json`
-\*    already exists as a corrupt/conflicting file so no orphan artifacts are published.
-\* 3. fs.write_output_file() (fs.py:120-141): write + fsync to a private .tmp file in the
+\*    already exists as a corrupt/conflicting file before publication. A later crash or race can orphan artifacts.
+\* 3. fs.write_output_file() (notedrop/fs.py:294-385): write + fsync to a private .tmp file in the
 \*    target's parent directory, then atomically `os.link` (force=False) or check non-symlink
 \*    regular file + `os.replace` (force=True) + parent dir fsync + unlink temp. Never exposes
 \*    0-byte truncated state on crash/ENOSPC and never mutates existing hardlinks in place.
@@ -152,6 +156,14 @@ SendPublishMsg ==
                    art1Disk, art2Disk,
                    fetchForce, outFile, outTmp, hardlinkData, outHadOldData, fetchPc, fetchOutcome>>
 
+SendCrashAfterArtifact ==
+    /\ sendPc \in {"pub_a1", "pub_a2"}
+    /\ sendPc' = "done"
+    /\ sendOutcome' = "crashed"
+    /\ UNCHANGED <<hasSessionJson, hasMessagesDir, hasSessionMd, hasAgentsMd, lsListedValid,
+                   art1Disk, art2Disk, keyedMsgDisk,
+                   fetchForce, outFile, outTmp, hardlinkData, outHadOldData, fetchPc, fetchOutcome>>
+
 FetchCreateTmp ==
     /\ fetchPc = "init"
     /\ IF outFile = "symlink" THEN
@@ -228,6 +240,7 @@ Next ==
     \/ SendPublishArt1
     \/ SendPublishArt2
     \/ SendPublishMsg
+    \/ SendCrashAfterArtifact
     \/ FetchCreateTmp
     \/ FetchWriteAndFsyncTmp
     \/ FetchCommit

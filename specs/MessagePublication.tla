@@ -1,14 +1,19 @@
 ---- MODULE MessagePublication ----
+\* @sync-commit 9832fa02ea7ebe6b0036ec28cb008bf5384ddb18
+\* @covers notedrop/store.py
+\* @covers notedrop/fs.py
+\* Payloads abstract normalized records (notedrop/store.py:95-102).
+\* Private staging and linking follow notedrop/fs.py:388-453.
 \* Fixed-design TLA+ model for notedrop message publication and --key idempotency.
 \* Fixes verified here:
-\* 1. Store.scan() (store.py:516): deduplicate records with identical semantic fields
-\*    (v, id, session, from, to, thread, in_reply_to, kind, subject, refs, body)
-\*    using deterministic min(ts) instead of marking timestamp-skew retries as conflicted.
+\* 1. Store.scan() (notedrop/store.py:733): deduplicate records with identical semantic fields
+\*    (id, session, from, to, thread, in_reply_to, kind, subject, refs, meta, body)
+\*    treating v2 as v3 with empty meta and using min(ts) instead of marking timestamp-skew retries as conflicted.
 \*    Any difference in semantic fields STILL marks the ID as conflicted.
-\* 2. Store.send_with_warnings() (store.py:674-685):
+\* 2. Store.send_with_warnings() (notedrop/store.py:1026-1069):
 \*    - On FileExistsError, re-scan the session (checking all copies + existing["id"] == message_id)
 \*      instead of reading only canonical <id>.json.
-\*    - After publish() for keyed sends, verify via scan() that no conflicting copy arrived
+\*    - After publish() for keyed sends, rescan if other entries changed that no conflicting copy arrived
 \*      in the TOCTOU window before returning exit 0.
 
 EXTENDS Naturals, FiniteSets
@@ -66,7 +71,7 @@ Outcomes == {
     "crashed"
 }
 
-\* FIXED Store.scan() (store.py:516):
+\* FIXED Store.scan() (notedrop/store.py:733):
 \* Conflict ONLY when semantic payloads disagree (ts-only differences resolve to min(ts)).
 ScanKConflicted ==
     /\ canonical.present
