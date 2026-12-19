@@ -1,11 +1,11 @@
 ---- MODULE ReviewGateContract ----
-\* @sync-commit: 9832fa02ea7ebe6b0036ec28cb008bf5384ddb18
+\* @sync-commit: 1e91f7d900555e93b9f23a62ec6cb03e438c6739
 \* @covers: .github/scripts/review_contract.py
 \* @covers: .github/workflows/review-gate-retrigger.yml
 \* @covers: .github/workflows/review-gate-trusted.yml
 \* Fixed-design TLA+ model of notedrop's exact-version Codex review gate and retrigger workflows.
 \* Fixes verified here:
-\* 1. .github/scripts/review_contract.py:637-654, .github/scripts/review_contract.py:830-844 (AdvisorySecurityNeverBypassed):
+\* 1. .github/scripts/review_contract.py:640-680, .github/scripts/review_contract.py:837-852 (AdvisorySecurityNeverBypassed):
 \*    Run `_head_summary_blocking` for advisory `security_review` whenever `completed is None`
 \*    (covering `not_requested` on exempt PRs and `stale` after a newer `@codex review`),
 \*    blocking on unknown status, literal `has_unresolved_findings: true`, or unverified
@@ -15,11 +15,11 @@
 \*      instead of hard-failing with exit 1.
 \*    - Wait/poll until an in-flight `review-gate` run completes instead of skipping; if it
 \*      finished with `conclusion != success` (e.g., read stale pre-edit snapshot), trigger rerun!
-\* 3. .github/scripts/review_contract.py:781-793 (EditedRequestRecoverable):
+\* 3. .github/scripts/review_contract.py:789-801 (EditedRequestRecoverable):
 \*    Block on `request_edited` only when no strictly newer unedited owner request for the
 \*    same head/generation supersedes the edited comment (requiring a fresh completion +
 \*    receipt strictly after that newer unedited request).
-\* 4. .github/scripts/review_contract.py:709-723 (SEC-09, ExternalOrContractDocNeverExempt):
+\* 4. .github/scripts/review_contract.py:717-732 (SEC-09, ExternalOrContractDocNeverExempt):
 \*    `docs_only` applies only when the PR author is the repository owner AND every changed
 \*    file is a non-contract Markdown file under `docs/*.md` (never external/fork PRs and
 \*    never README.md, AGENTS.md, or contract/hook docs).
@@ -29,7 +29,7 @@ EXTENDS Naturals, FiniteSets
 CONSTANTS
     MaxTime
 
-\* Final paginated evidence check, .github/scripts/review_contract.py:1033-1045.
+\* Final paginated evidence check, .github/scripts/review_contract.py:1041-1053.
 \* Unrelated events increase totalCount only. The expected lifecycle has one event.
 StablePage(filteredCount, latestMatches, identityMatches) ==
     /\ filteredCount \in Nat
