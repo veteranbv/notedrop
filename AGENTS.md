@@ -78,7 +78,7 @@ mailboxes, credentials, or provider chat histories.
 For CI or formal-spec changes, also run
 `python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v`,
 `python3 .github/scripts/check_workflow_pinning.py`,
-`python3 .github/scripts/check_tla.py specs`,
+`python3 .github/scripts/check_tla.py specs --coverage --fail-on-dead-actions`,
 `ruff check notedrop tests .github/scripts bin/notedrop`,
 `ruff format --check notedrop tests .github/scripts bin/notedrop`,
 `actionlint`, and `zizmor --offline .github`.
