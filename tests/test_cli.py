@@ -293,7 +293,7 @@ class CLITest(unittest.TestCase):
             ).stdout
         )
         self.assertEqual(got, [sent])
-        self.assertFalse((self.root / "state").exists())
+        self.assertFalse(list((self.root / "state").glob(f"*/{self.session}/bob")))
 
     def test_status_threads_tail_and_filtered_export_cli(self):
         q = json.loads(
@@ -459,6 +459,12 @@ class CLITest(unittest.TestCase):
                 self.assertIsNone(proc.poll(), "wait process exited before reaching wait loop")
                 self.assertLess(time.monotonic(), deadline, "wait process did not become ready")
                 time.sleep(0.01)
+            other = self.run_cli("--as", "bob", "wait", "--timeout", "0.1", code=2)
+            self.assertIn("active local wait", other.stderr)
+            join = self.run_cli("join", self.session, "--peers", "bob,carol", "--json")
+            self.assertIn("active local wait", join.stderr)
+            self.assertNotIn("carol", join.stderr)
+            self.run_cli("--as", "carol", "wait", "--timeout", "0.05", code=4)
             proc.send_signal(signal.SIGTERM)
             stdout, stderr = proc.communicate(timeout=5)
         finally:
@@ -468,6 +474,111 @@ class CLITest(unittest.TestCase):
         self.assertEqual(proc.returncode, 143)
         self.assertEqual(stdout, "")
         self.assertEqual(stderr, "")
+
+        self.run_cli("--as", "bob", "wait", "--timeout", "0.05", code=4)
+        self.assertEqual(self.run_cli("--as", "bob", "join", self.session).stderr, "")
+
+    def test_join_warns_on_history_and_local_receipts(self):
+        self.run_cli("--as", "alice", "send", "bob", "ready")
+        self.run_cli("--as", "bob", "ack", "--all")
+        result = self.run_cli("join", self.session, "--peers", "alice,bob,carol", "--json")
+        self.assertEqual(len(json.loads(result.stdout)), 3)
+        self.assertIn("alice already in use (session messages)", result.stderr)
+        self.assertIn("bob already in use (session messages, local receipts)", result.stderr)
+        self.assertNotIn("carol", result.stderr)
+
+    def test_terminal_signals_during_publication_and_cli_shutdown(self):
+        for sig, code in (("SIGINT", 130), ("SIGTERM", 143)):
+            harness = f"""
+import atexit, os, signal
+from notedrop import cli
+def again():
+    os.kill(os.getpid(), signal.SIGINT)
+    os.kill(os.getpid(), signal.SIGTERM)
+atexit.register(again)
+original = os.open
+def interrupt(path, flags, *args, **kwargs):
+    fd = original(path, flags, *args, **kwargs)
+    if str(path).endswith(".tmp"):
+        os.close(fd)
+        try:
+            os.kill(os.getpid(), signal.{sig})
+        finally:
+            again()
+    return fd
+os.open = interrupt
+raise SystemExit(cli.main())
+"""
+            result = subprocess.run(
+                [sys.executable, "-c", harness, "--as", "alice", "send", "bob", "hi"],
+                env=self.env,
+                cwd=REPO,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(result.returncode, code, result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertFalse(list((self.root / "mail").rglob("*.tmp")))
+
+    def test_wait_commits_output_and_respects_inherited_ignore(self):
+        self.run_cli("--as", "alice", "send", "bob", "ready")
+        for inherited in (True, False):
+            script = f"""
+import os, signal
+from notedrop import cli
+if {inherited}:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    run = cli.run
+    def check(args):
+        assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
+        os.kill(os.getpid(), signal.SIGTERM)
+        return run(args)
+    cli.run = check
+def late(warnings):
+    os.kill(os.getpid(), signal.SIGINT)
+    os.kill(os.getpid(), signal.SIGTERM)
+cli.emit_warnings = late
+raise SystemExit(cli.main())
+"""
+            result = subprocess.run(
+                [sys.executable, "-c", script, "--as", "bob", "wait", "--json"],
+                env=self.env,
+                cwd=REPO,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)[0]["body"], "ready")
+
+    def test_partial_ack_reports_completed_ids_on_stderr(self):
+        for body in ("first", "second"):
+            self.run_cli("--as", "alice", "send", "bob", body)
+        messages = json.loads(self.run_cli("--as", "bob", "inbox", "--json").stdout)
+        script = """
+from notedrop import cli, store
+touch = store.touch_exclusive
+def fail_second(fd, name):
+    touch(fd, name)
+    store.touch_exclusive = fail
+def fail(fd, name):
+    raise OSError("disk error")
+store.touch_exclusive = fail_second
+raise SystemExit(cli.main())
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", script, "--as", "bob", "ack", "--all", "--json"],
+            env=self.env,
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertIn(messages[0]["id"], result.stderr)
+        self.assertNotIn(messages[1]["id"], result.stderr)
 
     def test_fetch_force_rejects_fifo_without_blocking(self):
         sample = self.root / "payload.txt"
@@ -2117,7 +2228,7 @@ class CLITest(unittest.TestCase):
         )
         self.assertEqual(json.loads(full.stdout), [m_alice, m_bob])
         self.assertEqual(full.stderr, "")
-        self.assertFalse((self.root / "state").exists())
+        self.assertFalse(list((self.root / "state").glob(f"*/{self.session}/coord")))
 
     def test_status_thread_cli_and_conflict_filenames_cli(self):
         att = self.root / "spec.txt"
