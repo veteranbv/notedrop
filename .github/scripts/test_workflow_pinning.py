@@ -184,6 +184,22 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertIn('zizmor" --offline .github\n', ci)
         self.assertIn("check_spec_drift.py --repo . --strict", ci)
         self.assertIn("check_tla.py specs --coverage --fail-on-dead-actions", ci)
+        self.assertIn("verify_notedrop.py", ci)
+        self.assertIn("property-tests:", ci)
+        self.assertIn("HYPOTHESIS_PROFILE: ci", ci)
+        self.assertIn("--require-hashes", ci)
+        self.assertIn(".github/property-requirements.txt", ci)
+        tests_job = ci.split("\n  tests:\n", 1)[1].split("\n  property-tests:\n", 1)[0]
+        self.assertNotIn("pip install", tests_job)
+
+        explore = (WORKFLOWS / "property-explore.yml").read_text(encoding="utf-8")
+        self.assertIn("\npermissions: {}\n", explore)
+        self.assertIn("persist-credentials: false", explore)
+        self.assertIn("HYPOTHESIS_PROFILE: explore", explore)
+        self.assertIn("--require-hashes", explore)
+        self.assertIn(".github/property-requirements.txt", explore)
+        self.assertIn("--hypothesis-seed=", explore)
+        self.assertNotIn('${{ inputs.seed }}"', explore)
 
         release = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
         self.assertIn("tarfile", release)

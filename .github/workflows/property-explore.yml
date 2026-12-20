@@ -1,0 +1,68 @@
+name: Property Explore
+
+on:
+  schedule:
+    - cron: '19 10 * * 0'
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: Optional integer Hypothesis seed to replay a previous exploration run
+        required: false
+        type: string
+        default: ''
+
+permissions: {}
+
+concurrency:
+  group: property-explore-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  property-explore:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Install hash-pinned Hypothesis test dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv "${RUNNER_TEMP}/property-venv"
+          "${RUNNER_TEMP}/property-venv/bin/python" -m pip install \
+            --disable-pip-version-check \
+            --no-input \
+            --require-hashes \
+            --no-deps \
+            -r .github/property-requirements.txt
+      - name: Run rotating-seed Hypothesis exploration
+        shell: bash
+        env:
+          HYPOTHESIS_PROFILE: explore
+          INPUT_SEED: ${{ inputs.seed }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${INPUT_SEED}" ]]; then
+            if [[ ! "${INPUT_SEED}" =~ ^[0-9]+$ ]]; then
+              echo "::error::seed input must be a non-negative integer, got '${INPUT_SEED}'"
+              exit 1
+            fi
+            seed="${INPUT_SEED}"
+          else
+            seed="$(date -u +%Y%m%d)"
+          fi
+          echo "Hypothesis explore seed: ${seed}"
+          collected_output=$("${RUNNER_TEMP}/property-venv/bin/python" -m pytest -p no:cacheprovider --collect-only -q properties)
+          collected=$(printf '%s\n' "${collected_output}" | grep -c '^properties/.*::test_' || true)
+          if [[ "${collected}" -le 0 ]]; then
+            echo "::error::Expected >0 property tests collected, got ${collected}"
+            exit 1
+          fi
+          echo "Collected ${collected} property test(s)"
+          "${RUNNER_TEMP}/property-venv/bin/python" -m pytest -p no:cacheprovider properties -v --hypothesis-seed="${seed}"

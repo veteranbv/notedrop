@@ -11,13 +11,22 @@ Run from the repository root with Python 3.11+, Git, Ruff 0.12.7, actionlint
 
 ```sh
 python3 -m unittest discover -s tests -v
+python3 .agents/skills/verify-notedrop/scripts/verify_notedrop.py
 python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 python3 .github/scripts/check_workflow_pinning.py
 python3 .github/scripts/check_tla.py specs --coverage --fail-on-dead-actions
-ruff check notedrop tests .github/scripts bin/notedrop
-ruff format --check notedrop tests .github/scripts bin/notedrop
+ruff check notedrop tests .github/scripts bin/notedrop properties .agents/skills/verify-notedrop/scripts
+ruff format --check notedrop tests .github/scripts bin/notedrop properties .agents/skills/verify-notedrop/scripts
 actionlint
 zizmor --offline .github
+```
+
+To run the isolated Hypothesis property suite locally without adding runtime
+dependencies to `notedrop`, install `.github/property-requirements.txt` into a
+disposable virtual environment with `--require-hashes --no-deps` and run:
+
+```sh
+HYPOTHESIS_PROFILE=ci pytest -p no:cacheprovider properties -v
 ```
 
 Product tests use temporary mailboxes and fictional data. Review-gate tests
@@ -51,14 +60,19 @@ intentional finding carries an inline `# zizmor: ignore[...]` with its reason.
 
 ## Required checks
 
-- `ci` combines Python 3.11 and 3.14 tests on macOS and Linux with lint,
-  formatting, review-gate regression tests, TLA+ model checking, and workflow
-  validation. Every component job and matrix entry must succeed. Pull requests
-  that touch only regular non-executable (`100644`) `docs/*.md` files outside
-  contract and security docs (`README.md`, `docs/protocol.md`,
-  `docs/commands.md`, `docs/host-integrations.md`, `docs/ci.md`, and
-  `AGENTS.md`) skip the `tests` and `quality` jobs; symlinks, executable mode
-  changes, and any other paths run the full suite.
+- `ci` combines Python 3.11 and 3.14 package-free unit tests and isolated
+  empirical CLI verification on macOS and Linux with an isolated deterministic
+  Hypothesis `property-tests` job (installed from hash-pinned
+  `.github/property-requirements.txt`), lint, formatting, review-gate
+  regression tests, TLA+ model checking, and workflow validation. Every
+  component job and matrix entry must succeed. Pull requests that touch only
+  regular non-executable (`100644`) `docs/*.md` files outside contract and
+  security docs (`README.md`, `docs/protocol.md`, `docs/commands.md`,
+  `docs/host-integrations.md`, `docs/ci.md`, and `AGENTS.md`) skip the `tests`,
+  `property-tests`, and `quality` jobs; symlinks, executable mode changes, and
+  any other paths run the full suite. `.github/workflows/property-explore.yml`
+  runs deeper weekly exploration (`HYPOTHESIS_PROFILE=explore`, 500 examples)
+  with a rotating UTC-date seed (or manual `workflow_dispatch` seed replay).
 - `review-gate` is a short, one-shot check of the current PR head. It never
   waits for a model. It passes only when the repository owner's
   `@codex review` request names the exact current head commit, Codex has

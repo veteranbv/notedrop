@@ -683,6 +683,8 @@ class StructuralAndSecurityInvariantTest(unittest.TestCase):
     def test_privacy_and_fixture_hygiene(self) -> None:
         scan_roots = (
             REPO / "tests",
+            REPO / "properties",
+            REPO / ".agents" / "skills" / "verify-notedrop",
             REPO / ".github" / "scripts" / "fixtures",
             REPO / "sessions" / "examples",
         )
