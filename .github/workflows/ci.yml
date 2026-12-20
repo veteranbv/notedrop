@@ -97,6 +97,48 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Test mailbox, CLI, symlinks, and ignore rules
         run: python -m unittest discover -s tests -v
+      - name: Run isolated empirical CLI smoke verification
+        run: python .agents/skills/verify-notedrop/scripts/verify_notedrop.py
+
+  property-tests:
+    needs: [changes]
+    if: ${{ needs.changes.outputs.docs_only != 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Install hash-pinned Hypothesis test dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv "${RUNNER_TEMP}/property-venv"
+          "${RUNNER_TEMP}/property-venv/bin/python" -m pip install \
+            --disable-pip-version-check \
+            --no-input \
+            --require-hashes \
+            --no-deps \
+            -r .github/property-requirements.txt
+      - name: Run deterministic Hypothesis property suite
+        shell: bash
+        env:
+          HYPOTHESIS_PROFILE: ci
+        run: |
+          set -euo pipefail
+          collected_output=$("${RUNNER_TEMP}/property-venv/bin/python" -m pytest -p no:cacheprovider --collect-only -q properties)
+          collected=$(printf '%s\n' "${collected_output}" | grep -c '^properties/.*::test_' || true)
+          if [[ "${collected}" -le 0 ]]; then
+            echo "::error::Expected >0 property tests collected, got ${collected}"
+            exit 1
+          fi
+          echo "Collected ${collected} property test(s)"
+          "${RUNNER_TEMP}/property-venv/bin/python" -m pytest -p no:cacheprovider properties -v
 
   quality:
     needs: [changes]
@@ -123,8 +165,8 @@ jobs:
           printf '%s  %s\n' "${RUFF_SHA256}" "${archive}" | sha256sum --check --strict
           mkdir -p "${RUNNER_TEMP}/notedrop-ruff"
           tar -xzf "${archive}" -C "${RUNNER_TEMP}/notedrop-ruff" --strip-components=1
-          "${RUNNER_TEMP}/notedrop-ruff/ruff" check notedrop tests .github/scripts bin/notedrop
-          "${RUNNER_TEMP}/notedrop-ruff/ruff" format --check notedrop tests .github/scripts bin/notedrop
+          "${RUNNER_TEMP}/notedrop-ruff/ruff" check notedrop tests .github/scripts bin/notedrop properties .agents/skills/verify-notedrop/scripts
+          "${RUNNER_TEMP}/notedrop-ruff/ruff" format --check notedrop tests .github/scripts bin/notedrop properties .agents/skills/verify-notedrop/scripts
       - name: Test review authorization and freshness
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
       - name: Check immutable action references and privileged triggers
@@ -188,7 +230,7 @@ jobs:
   ci:
     # Keep one stable required check when the test matrix changes.
     if: ${{ always() }}
-    needs: [changes, tests, quality]
+    needs: [changes, tests, property-tests, quality]
     runs-on: ubuntu-slim
     timeout-minutes: 2
     steps:
@@ -198,6 +240,7 @@ jobs:
           CHANGES_RESULT: ${{ needs.changes.result }}
           DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
           TESTS_RESULT: ${{ needs.tests.result }}
+          PROPERTY_TESTS_RESULT: ${{ needs.property-tests.result }}
           QUALITY_RESULT: ${{ needs.quality.result }}
         run: |
           set -euo pipefail
@@ -209,7 +252,7 @@ jobs:
           if [[ "${DOCS_ONLY}" == "true" ]]; then
             expected="skipped"
           fi
-          if [[ "${TESTS_RESULT}" != "${expected}" || "${QUALITY_RESULT}" != "${expected}" ]]; then
-            echo "::error::Checks incomplete (docs_only=${DOCS_ONLY}): tests=${TESTS_RESULT} quality=${QUALITY_RESULT} (expected ${expected})"
+          if [[ "${TESTS_RESULT}" != "${expected}" || "${PROPERTY_TESTS_RESULT}" != "${expected}" || "${QUALITY_RESULT}" != "${expected}" ]]; then
+            echo "::error::Checks incomplete (docs_only=${DOCS_ONLY}): tests=${TESTS_RESULT} property-tests=${PROPERTY_TESTS_RESULT} quality=${QUALITY_RESULT} (expected ${expected})"
             exit 1
           fi
