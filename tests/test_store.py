@@ -30,6 +30,7 @@ from notedrop.store import (
     Snapshot,
     Store,
     deterministic_key_id,
+    uuid7_hex,
 )
 
 REPO = Path(__file__).resolve().parents[1]
@@ -724,11 +725,31 @@ class MailboxTest(unittest.TestCase):
 
     def test_same_millisecond_sends_preserve_monotonic_order(self):
         fixed_ns = 1_800_000_000_000 * 1_000_000
-        with patch("notedrop.store.time.time_ns", return_value=fixed_ns):
+        # The id generator remembers the last time it used. Restore it with the clock.
+        with (
+            patch("notedrop.store.time.time_ns", return_value=fixed_ns),
+            patch("notedrop.store._UUID7_LAST_TS", -1),
+            patch("notedrop.store._UUID7_LAST_SEQ", 0),
+        ):
             sent = [self.send(f"msg-{i}", sender="alice", to="bob") for i in range(12)]
         scanned = self.store.scan(self.session).messages
         self.assertEqual([m["id"] for m in scanned], [m["id"] for m in sent])
         self.assertEqual([m["body"] for m in scanned], [f"msg-{i}" for i in range(12)])
+
+    def test_fixed_clock_test_leaves_later_ids_in_order(self):
+        # With the last-used time left in the future, every later id in the process is unordered.
+        now_ms = 1_700_000_000_000
+        with (
+            patch("notedrop.store.time.time_ns", return_value=now_ms * 1_000_000),
+            patch("notedrop.store._UUID7_LAST_TS", now_ms),
+            patch("notedrop.store._UUID7_LAST_SEQ", 3000),
+        ):
+            ids = [uuid7_hex()]
+            result = unittest.TestResult()
+            MailboxTest("test_same_millisecond_sends_preserve_monotonic_order").run(result)
+            self.assertTrue(result.wasSuccessful(), result.failures + result.errors)
+            ids += [uuid7_hex() for _ in range(100)]
+        self.assertEqual(ids, sorted(ids))
 
     def test_fetch_artifact_rejects_corrupted_or_truncated_content(self):
         src = self.root / "report.bin"
