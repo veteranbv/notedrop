@@ -158,8 +158,9 @@ def _mkdir_parents_0700(root: Path) -> None:
                 os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
                 dir_fd=parent_fd,
             )
-            os.close(parent_fd)
-            parent_fd = child
+            # Repoint before closing, as in directory() below.
+            parent_fd, previous = child, parent_fd
+            os.close(previous)
     finally:
         os.close(parent_fd)
 
@@ -182,8 +183,11 @@ def directory(root: Path, *parts: str, create: bool = False):
                 if created:
                     os.fsync(fd)
             child = os.open(part, flags, dir_fd=fd)
-            os.close(fd)
-            fd = child
+            # Repoint fd before closing its old value. A signal handler that raises between
+            # the two must not leave fd naming a closed descriptor: the finally block would
+            # fail with EBADF and hide the interrupt.
+            fd, previous = child, fd
+            os.close(previous)
         yield fd
     finally:
         os.close(fd)
