@@ -1567,6 +1567,7 @@ def run_tail(store, session, args):
             print_message(message, flush=True)
 
     fingerprint, snapshot = store.baseline_and_read(session, lambda: store.scan(session))
+    store.check_thread(snapshot.messages, args.thread)
     filtered = store.filter_messages(
         snapshot.messages,
         kinds=kinds,
@@ -1590,6 +1591,7 @@ def run_tail(store, session, args):
             continue
         fingerprint = current
         snapshot = store.scan(session)
+        store.check_thread(snapshot.messages, args.thread)
         new_warnings = [w for w in snapshot.warnings if w not in reported_warnings]
         if new_warnings:
             emit_warnings(new_warnings)
@@ -1751,6 +1753,7 @@ def run(args):
         if args.sender is not None:
             alias(args.sender)
         result = store.scan(session)
+        store.check_thread(result.messages, args.thread)
         result.messages = store.filter_messages(
             result.messages,
             kinds=kinds,
@@ -1786,6 +1789,7 @@ def run(args):
     if args.command == "tree":
         checked(args.thread_id, ID, "thread ID")
         result = store.scan(session)
+        store.check_thread(result.messages, args.thread_id)
         thread_messages = [m for m in result.messages if m["thread"] == args.thread_id]
         if args.json:
             print(_json_dumps(thread_messages))
