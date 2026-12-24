@@ -492,6 +492,8 @@ class CLITest(unittest.TestCase):
             harness = f"""
 import atexit, os, signal
 from notedrop import cli
+# A shell starts background jobs with SIGINT ignored, and notedrop respects that.
+signal.signal(signal.SIGINT, signal.default_int_handler)
 def again():
     os.kill(os.getpid(), signal.SIGINT)
     os.kill(os.getpid(), signal.SIGTERM)
