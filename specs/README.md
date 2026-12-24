@@ -38,3 +38,7 @@ against its surrounding function, and update transitions and invariants
 together. Run both test suites and TLC with coverage before recording a new
 implementation SHA. Keep the source commit separate from the model update
 so its SHA is available when writing the header.
+
+`ReviewGateContract.tla` has no `@sync-commit`. The drift check then uses the last
+commit that changed the model, so a contract change and its model update can be
+one squash commit.

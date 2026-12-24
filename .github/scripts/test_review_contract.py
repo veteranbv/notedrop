@@ -396,6 +396,16 @@ class ReviewContractSmokeTest(unittest.TestCase):
         zero_patch = _dependabot_snapshot("Bump foo from 0.1.0 to 0.1.1")
         self.assertEqual(rc.review_exemption(zero_patch), "dependabot_minor_or_patch")
 
+        # A group title names no versions, so the commit message decides.
+        for version, exemption in (("0.14.2", "dependabot_minor_or_patch"), ("0.15.0", None)):
+            group = _dependabot_snapshot("Bump the minor-and-patch group with 1 update")
+            self.assertIsNone(rc.review_exemption(group))
+            group["commits"][0]["message"] = (
+                f"Updates `ruff` from 0.14.1 to {version}\n\n---\n"
+                "updated-dependencies:\n- dependency-name: ruff\n...\n"
+            )
+            self.assertEqual(rc.review_exemption(group), exemption)
+
         # Multi-bump where every bump is minor/patch is allowed.
         multi_ok = _dependabot_snapshot("Bump a from 1.0.0 to 1.1.0 and b from 0.2.1 to 0.2.2")
         self.assertEqual(rc.review_exemption(multi_ok), "dependabot_minor_or_patch")
