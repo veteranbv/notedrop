@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import stat
+import time
 import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
@@ -68,7 +69,10 @@ def _is_case_insensitive_dir(path: Path) -> bool:
 
 def canonical_path(path: Path | str) -> Path:
     """Resolve symlinks and canonicalize on-disk casing/normalization when supported."""
-    resolved = Path(path).expanduser().resolve()
+    try:
+        resolved = Path(path).expanduser().resolve()
+    except RuntimeError as exc:  # An unknown ~user, or a symlink loop before Python 3.13.
+        raise Error(f"Could not resolve {path}: {exc}") from exc
     missing: list[str] = []
     cur = resolved
     while True:
@@ -193,12 +197,27 @@ def directory(root: Path, *parts: str, create: bool = False):
         os.close(fd)
 
 
-def try_claim(fd: int, *, probe: bool = False) -> bool:
-    """Hold a local lock until the directory descriptor closes. Never unlink its inode."""
+def _try_flock(fd: int, operation: int) -> bool:
     try:
-        fcntl.flock(fd, (fcntl.LOCK_SH if probe else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        fcntl.flock(fd, operation | fcntl.LOCK_NB)
     except BlockingIOError:
         return False
+    return True
+
+
+def try_claim(fd: int, *, probe: bool = False) -> bool:
+    """Hold a local lock until the directory descriptor closes. Never unlink its inode.
+
+    Only a claim is exclusive. A probe shares the lock for a moment, which also blocks
+    a claim, so only a failed shared attempt proves that someone else holds the claim.
+    """
+    if probe:
+        return _try_flock(fd, fcntl.LOCK_SH)
+    while not _try_flock(fd, fcntl.LOCK_EX):
+        if not _try_flock(fd, fcntl.LOCK_SH):
+            return False
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        time.sleep(0.01)
     return True
 
 
@@ -215,13 +234,17 @@ def touch_exclusive(fd: int, name: str) -> None:
 
 
 def _read_checked(handle: int, label: str, limit: int) -> bytes:
-    with os.fdopen(handle, "rb") as stream:
-        info = os.fstat(stream.fileno())
+    """Read and close `handle`. Check it first: fdopen fails on a directory and leaves it open."""
+    try:
+        info = os.fstat(handle)
         if not stat.S_ISREG(info.st_mode):
             raise Error(f"Not a regular file: {label}")
         if info.st_size > limit:
             raise Error(f"File exceeds {limit} bytes: {label}")
-        content = stream.read(limit + 1)
+        with os.fdopen(handle, "rb", closefd=False) as stream:
+            content = stream.read(limit + 1)
+    finally:
+        os.close(handle)
     if len(content) > limit:
         raise Error(f"File exceeds {limit} bytes: {label}")
     return content

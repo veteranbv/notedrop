@@ -1,6 +1,7 @@
 """Command-line interface; global options may precede or follow the command."""
 
 import argparse
+import codecs
 import contextlib
 import json
 import os
@@ -648,9 +649,25 @@ def _json_escape_match(match):
     return f"\\u{0xD800 | (cp >> 10):04x}\\u{0xDC00 | (cp & 0x3FF):04x}"
 
 
+def _stdout_is_utf8():
+    encoding = getattr(sys.stdout, "encoding", None)
+    return not encoding or codecs.lookup(encoding).name == "utf-8"
+
+
+def _as_stdout_shows(text):
+    """Apply the escapes of a stdout that is not UTF-8, so a byte limit counts them too."""
+    if _stdout_is_utf8():
+        return text
+    encoding, errors = sys.stdout.encoding, sys.stdout.errors
+    return text.encode(encoding, errors).decode(encoding, errors)
+
+
 def _json_dumps(value, *, sort_keys=False):
-    """Serialize JSON preserving readable UTF-8 while escaping terminal/LLM stealth chars."""
-    raw = json.dumps(value, ensure_ascii=False, sort_keys=sort_keys)
+    """Serialize JSON preserving readable UTF-8 while escaping terminal/LLM stealth chars.
+
+    Escape everything beyond ASCII if the locale gives stdout another encoding.
+    """
+    raw = json.dumps(value, ensure_ascii=not _stdout_is_utf8(), sort_keys=sort_keys)
     return _JSON_STEALTH_RE.sub(_json_escape_match, raw)
 
 
@@ -935,7 +952,7 @@ def _render_brief_state(state, now_ms, note=""):
     out = "\n".join(lines)
     if note:
         out += note
-    return out
+    return _as_stdout_shows(out)
 
 
 def _shrink_md_list(state, key, now_ms, note, max_bytes, *, keep_end):
@@ -2029,6 +2046,9 @@ def main(argv=None):
                 if signal.getsignal(sig) != signal.SIG_IGN:
                     previous[sig] = signal.signal(sig, _interrupt)
         code, args = 0, None
+        if argv is None and not _stdout_is_utf8() and sys.stdout.errors == "strict":
+            # A character the locale cannot show must not hide a message or fail a send.
+            sys.stdout.reconfigure(errors="backslashreplace")
         try:
             args = parser().parse_args(argv)
             code = run(args)

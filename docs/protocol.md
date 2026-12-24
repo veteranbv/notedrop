@@ -186,7 +186,8 @@ lock on `<state_home>/<root_id>/<session>/.claims/<alias>/` while waiting.
 A second waiter with the same local identity exits 2. Empty directories
 remain after exit, but the lock releases on close or process death. `join`
 checks active waits, local receipt directories and message participants
-without reserving the alias. Warnings are advisory. Separate state roots
+without reserving the alias, and a wait that starts during that check is not
+refused. Warnings are advisory. Separate state roots
 and other machines cannot see the lock. Use distinct aliases for each agent.
 
 Wait polls message files. External receipt changes alone do not trigger a

@@ -1,5 +1,4 @@
 ---- MODULE SessionAndAttach ----
-\* @sync-commit: 8dbe866ad4a076d8fff1abce7df9966b1acc8390
 \* @covers: notedrop/store.py
 \* @covers: notedrop/fs.py
 \* @covers: docs/protocol.md
@@ -13,7 +12,7 @@
 \*    (a) verify `messages/` exists, (b) pre-check existing artifacts for digest conflicts,
 \*    and (c) if --key is set, check via non-following stat/read whether `<keyed_id>.json`
 \*    already exists as a corrupt/conflicting file before publication. A later crash or race can orphan artifacts.
-\* 3. fs.write_output_file() (notedrop/fs.py:298-389): write + fsync to a private .tmp file in the
+\* 3. fs.write_output_file() (notedrop/fs.py:321-412): write + fsync to a private .tmp file in the
 \*    target's parent directory, then atomically `os.link` (force=False) or check non-symlink
 \*    regular file + `os.replace` (force=True) + parent dir fsync + unlink temp. Never exposes
 \*    0-byte truncated state on crash/ENOSPC and never mutates existing hardlinks in place.
