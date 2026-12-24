@@ -3,7 +3,7 @@
 \* @covers: notedrop/store.py
 \* @covers: notedrop/cli.py
 \* Quorum and final timeout scan in notedrop/store.py:1291-1344.
-\* Partial output and missing peers in notedrop/cli.py:1898-1924.
+\* Partial output and missing peers in notedrop/cli.py:1899-1925.
 \* Permanent TLA+ model of notedrop quorum `wait --expect P1,P2` (exit codes 0/3/4/130/143).
 \* Models Store.wait(..., expect={"P1", "P2"}) with two expected peers plus an optional
 \* unrelated/unreadable file, baseline fp-before-inbox ordering, quorum settle, warning

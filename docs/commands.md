@@ -104,5 +104,10 @@ transcript. None of these commands acknowledge messages.
 | `130` | Interrupted by `SIGINT` |
 | `143` | Terminated by `SIGTERM` |
 
+A reader that closes stdout early (for example `| head -1`) is not a failure.
+notedrop stops quietly and exits with the status it had already decided, or
+`0` if it was still printing. `send`, `reply`, and `ack` finish their write
+before they print, so they still exit `0`.
+
 See [the file protocol](protocol.md) for the wire schema, publication rules, and
 conflict behavior.
