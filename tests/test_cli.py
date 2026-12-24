@@ -1929,8 +1929,10 @@ raise SystemExit(cli.main())
         self.assertIn("Python 3.11+", res.stderr)
 
     def test_v3_meta_cli_send_reply_filter_render_export_brief_search_and_ack(self):
+        from notedrop import __version__
+
         version_out = self.run_cli("--version").stdout.strip()
-        self.assertEqual(version_out, "notedrop 0.4.0")
+        self.assertEqual(version_out, f"notedrop {__version__}")
 
         # Send with repeatable --meta (including '=' in value and ANSI escape).
         sent = json.loads(
