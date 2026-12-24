@@ -1,5 +1,5 @@
 ---- MODULE ReadReceiptLifecycle ----
-\* @sync-commit: d91f14f54bd7268164c0a623cf9697bcdd9d8aa5
+\* @sync-commit: 8dbe866ad4a076d8fff1abce7df9966b1acc8390
 \* @covers: notedrop/store.py
 \* @covers: notedrop/fs.py
 \* Fixed-design TLA+ model of notedrop read-receipt lifecycle.
