@@ -1,6 +1,7 @@
 """Command-line interface; global options may precede or follow the command."""
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -1897,6 +1898,7 @@ def run(args):
         )
         # Commit to the observed result before writing any part of it.
         _finish_signals()
+        args.decided = 4 if timed_out else 0 if result.messages else 3
         if timed_out:
             if expect_list is not None:
                 expect_set = set(expect_list)
@@ -2008,9 +2010,24 @@ def main(argv=None):
             for sig in (signal.SIGINT, signal.SIGTERM):
                 if signal.getsignal(sig) != signal.SIG_IGN:
                     previous[sig] = signal.signal(sig, _interrupt)
+        code, args = 0, None
         try:
             args = parser().parse_args(argv)
-            return run(args)
+            code = run(args)
+            # Meet a closed stdout here, where it can be handled, not at interpreter exit.
+            sys.stdout.flush()
+            return code
+        except BrokenPipeError:
+            # The reader closed stdout early. Any send, reply, or ack finished before it
+            # printed, so keep the status already decided (0 while still printing). An
+            # unbuffered or large write fails inside run(); wait records its status first.
+            _finish_signals()
+            if argv is None:
+                # The interpreter skips a closed stream in its exit-time flush, which
+                # would otherwise report the same error again and exit 120.
+                with contextlib.suppress(OSError, ValueError):
+                    sys.stdout.close()
+            return code or getattr(args, "decided", 0)
         except (Error, OSError, UnicodeError) as exc:
             _finish_signals()
             print(f"notedrop: {safe_inline(exc)}", file=sys.stderr)
