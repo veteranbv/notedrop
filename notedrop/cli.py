@@ -515,6 +515,17 @@ def required(config, key):
     return value
 
 
+def require_session(store, session):
+    """Fail with the session name and the folder searched, not a bare errno."""
+    path = store.session_path(session)
+    if not os.path.lexists(path):
+        raise Error(
+            f"Session {session!r} not found in {path.parent}; run `notedrop ls` to list "
+            "the sessions there, or point --home or NOTEDROP_HOME at the data root that "
+            "holds it"
+        )
+
+
 def parse_kinds(raw):
     if raw is None:
         return None
@@ -1664,6 +1675,8 @@ def run(args):
         reader_opt = config["alias"]["value"]
         if reader_opt is not None:
             alias(reader_opt)
+        if session_opt is not None:
+            require_session(store, session_opt)
         report = store.doctor(session=session_opt, reader=reader_opt)
         if args.json:
             print(_json_dumps(report))
@@ -1672,6 +1685,7 @@ def run(args):
         return 0 if report["ok"] else 3
 
     session = args.target_session if args.command == "join" else required(config, "session")
+    require_session(store, session)
 
     if args.command == "join":
         if args.alias is not None and args.peers is not None:
