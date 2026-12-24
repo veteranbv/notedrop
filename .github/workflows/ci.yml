@@ -62,7 +62,7 @@ jobs:
               break
             fi
             case "$f" in
-              README.md|docs/protocol.md|docs/commands.md|docs/host-integrations.md|docs/ci.md)
+              README.md|docs/protocol.md|docs/commands.md|docs/host-integrations.md|docs/ci.md|docs/agent-quickstart.md)
                 docs_only="false"
                 break
                 ;;
