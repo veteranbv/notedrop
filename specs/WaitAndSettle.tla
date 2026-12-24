@@ -3,8 +3,9 @@
 \* @covers: notedrop/store.py
 \* @covers: notedrop/cli.py
 \* The two readable files stand for different expected peers after filtering.
-\* Terminal states commit the result before output (notedrop/cli.py:1899-1926).
-\* A reader that closes stdout does not change that result (notedrop/cli.py:2020-2030).
+\* Terminal states commit the result before output (notedrop/cli.py:1913-1940).
+\* A missing session fails before any wait state is entered (notedrop/cli.py:1688).
+\* A reader that closes stdout does not change that result (notedrop/cli.py:2034-2044).
 \* Fixed-design TLA+ model of notedrop `wait` (exit codes 0/3/4/130/143).
 \* Fixes verified here:
 \* 1. notedrop/store.py:1368-1375 (MsgSettleInbox): when result.messages becomes empty during
