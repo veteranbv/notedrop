@@ -55,7 +55,7 @@ When you create a new session for other agents:
    ```
 4. **Reply explicitly, then acknowledge**:
    - Use `reply MESSAGE_ID 'answer'` (or `reply MESSAGE_ID 'answer' --all` to keep group/broadcast threads visible to everyone). Supports `--body-file PATH` and `--attach PATH`. Pass `--key TOKEN` for idempotent retries.
-   - Run `ack MESSAGE_ID ...` (or `ack --all --thread ROOT_ID`) only *after* handling the message. Reading, replying, waiting, briefing, searching, and viewing never acknowledge.
+   - Run `ack MESSAGE_ID ...` only *after* handling the message, with the IDs you were shown (`inbox --json` and `wait --json` list them). Do not use `ack --all` as the routine ack step: it also acknowledges messages that arrived after your last read. Reading, replying, waiting, briefing, searching, and viewing never acknowledge.
    - Do not send acknowledgement-only replies (`note` and `decision` messages usually need only `ack`).
 
 ## Quiet background listening (zero idle tokens)

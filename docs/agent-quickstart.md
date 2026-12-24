@@ -34,8 +34,10 @@ Nothing writes a shared active-session setting.
 3. Handle each relevant question. Reply using its full message ID (add `--all`
    on group or broadcast threads). Pass `--kind`, `--subject`, `--ref`, and
    optional `--key` for idempotent retries.
-4. Run `ack ID ...` (or `ack --all --thread ROOT_ID`) after handling. Reading,
-   replying, waiting, searching, and viewing never acknowledge.
+4. Run `ack ID ...` after handling, with the IDs you were shown. `ack --all`
+   also acknowledges messages that arrived after your last read, so keep it
+   for clearing a backlog on purpose. Reading, replying, waiting, searching,
+   and viewing never acknowledge.
 5. For quiet, zero-token background monitoring over minutes or hours, run
    `wait --timeout 0 --json` as a host background task (see
    [host integrations](host-integrations.md)). Check the inbox before declaring
