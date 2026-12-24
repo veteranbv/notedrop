@@ -77,9 +77,15 @@ class ClosedStdoutTest(unittest.TestCase):
                 self.assert_quiet(self.run_closed(*command))
 
     def test_wait_keeps_the_status_it_decided(self):
-        self.assert_quiet(self.run_closed("--as", "bob", "wait", "--timeout", "0.2", "--json"), 4)
-        self.run_cli("--as", "alice", "send", "bob", "wake")
-        self.assert_quiet(self.run_closed("--as", "bob", "wait", "--timeout", "5", "--json"))
+        # Unbuffered, the write fails while wait is printing and not at the flush in main().
+        for unbuffered in ("", "1"):
+            with self.subTest(unbuffered=unbuffered):
+                self.env["PYTHONUNBUFFERED"] = unbuffered
+                reader = f"bob{unbuffered}"
+                wait = ("--as", reader, "wait", "--json", "--timeout")
+                self.assert_quiet(self.run_closed(*wait, "0.2"), 4)
+                self.run_cli("--as", "alice", "send", reader, "wake")
+                self.assert_quiet(self.run_closed(*wait, "5"))
 
 
 if __name__ == "__main__":
