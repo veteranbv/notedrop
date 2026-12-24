@@ -3,7 +3,7 @@
 \* @covers: notedrop/store.py
 \* @covers: notedrop/fs.py
 \* Payloads abstract normalized records (notedrop/store.py:95-102).
-\* Private staging and linking follow notedrop/fs.py:388-453.
+\* Private staging and linking follow notedrop/fs.py:392-457.
 \* Fixed-design TLA+ model for notedrop message publication and --key idempotency.
 \* Fixes verified here:
 \* 1. Store.scan() (notedrop/store.py:733): deduplicate records with identical semantic fields
