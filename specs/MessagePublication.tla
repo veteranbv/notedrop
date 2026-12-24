@@ -1,5 +1,5 @@
 ---- MODULE MessagePublication ----
-\* @sync-commit: d91f14f54bd7268164c0a623cf9697bcdd9d8aa5
+\* @sync-commit: 8dbe866ad4a076d8fff1abce7df9966b1acc8390
 \* @covers: notedrop/store.py
 \* @covers: notedrop/fs.py
 \* Payloads abstract normalized records (notedrop/store.py:95-102).
