@@ -1,5 +1,6 @@
 """Exercise the policy with valid pins and realistic accidental regressions."""
 
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -173,10 +174,23 @@ class WorkflowPolicyTest(unittest.TestCase):
     def test_ci_and_release_guardrail_invariants(self):
         ci = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
         self.assertIn("\npermissions: {}\n", ci)
-        self.assertIn(
-            "README.md|docs/protocol.md|docs/commands.md|docs/host-integrations.md|docs/ci.md",
-            ci,
+        listed = re.search(r"^ +(README\.md\|\S+)\)$", ci, re.MULTILINE)
+        self.assertIsNotNone(listed)
+        full_ci_docs = set(listed.group(1).split("|"))
+        self.assertLessEqual(
+            {"docs/protocol.md", "docs/commands.md", "docs/host-integrations.md", "docs/ci.md"},
+            full_ci_docs,
         )
+        # A docs-only change skips the tests, so a document they read must run full CI.
+        read_by_tests = {
+            f"docs/{name}"
+            for path in (WORKFLOWS.parents[1] / "tests").glob("test_*.py")
+            for name in re.findall(
+                r'"docs(?:/|" / ")([\w-]+\.md)"', path.read_text(encoding="utf-8")
+            )
+        }
+        self.assertIn("docs/agent-quickstart.md", read_by_tests)
+        self.assertLessEqual(read_by_tests, full_ci_docs)
         self.assertNotIn("AGENTS\\.md", ci)
         self.assertIn("--no-renames --raw", ci)
         self.assertIn('ruff" check notedrop tests .github/scripts bin/notedrop', ci)

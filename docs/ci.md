@@ -68,7 +68,8 @@ intentional finding carries an inline `# zizmor: ignore[...]` with its reason.
   component job and matrix entry must succeed. Pull requests that touch only
   regular non-executable (`100644`) `docs/*.md` files outside contract and
   security docs (`README.md`, `docs/protocol.md`, `docs/commands.md`,
-  `docs/host-integrations.md`, `docs/ci.md`, and `AGENTS.md`) skip the `tests`,
+  `docs/host-integrations.md`, `docs/ci.md`, and `AGENTS.md`) and outside
+  `docs/agent-quickstart.md`, which a test reads, skip the `tests`,
   `property-tests`, and `quality` jobs; symlinks, executable mode changes, and
   any other paths run the full suite. `.github/workflows/property-explore.yml`
   runs deeper weekly exploration (`HYPOTHESIS_PROFILE=explore`, 500 examples)
@@ -90,8 +91,8 @@ only waiting for a code-review receipt (never lifecycle, thread, attribution,
 identity, or summary-finding checks): `docs_only` (PRs authored by the
 repository owner with no renamed files that touch only non-contract `docs/*.md`
 files, excluding `README.md`, `AGENTS.md`, `docs/protocol.md`,
-`docs/commands.md`, `docs/host-integrations.md`, and `docs/ci.md`, matching
-`ci.yml`; external or fork PRs and contract-doc changes never qualify) and
+`docs/commands.md`, `docs/host-integrations.md`, and `docs/ci.md`; external or
+fork PRs and contract-doc changes never qualify) and
 `dependabot_minor_or_patch` (non-`.github/` manifest updates where
 every commit is authored by exact Dependabot identity and committed by
 Dependabot or GitHub's `noreply@github.com` web-flow committer, and every
