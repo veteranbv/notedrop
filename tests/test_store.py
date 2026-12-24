@@ -357,6 +357,48 @@ class MailboxTest(unittest.TestCase):
         self.assertEqual(len(result.messages), 1)
         self.assertEqual(len(result.warnings), 2)
 
+    def test_folder_named_like_a_message_is_the_same_warning_every_time(self):
+        self.send()
+        (self.messages / "folder.json").mkdir()
+        before = len(os.listdir("/dev/fd"))
+        scans = [self.store.scan(self.session) for _ in range(3)]
+        self.assertEqual(len(os.listdir("/dev/fd")), before)
+        for result in scans:
+            self.assertEqual(len(result.messages), 1)
+            self.assertEqual(result.warnings, scans[0].warnings)
+        self.assertIn("Not a regular file", scans[0].warnings[0])
+
+    def test_wait_reads_once_per_change_beside_a_folder_named_like_a_message(self):
+        (self.messages / "folder.json").mkdir()
+        sleep, sent = time.sleep, []
+
+        def send_once(seconds):
+            if not sent:
+                sent.append(self.send(to="carol"))
+            sleep(seconds)
+
+        with (
+            patch("notedrop.store.time.sleep", side_effect=send_once),
+            patch.object(self.store, "inbox", wraps=self.store.inbox) as inbox,
+        ):
+            result, timed_out = self.store.wait(
+                self.session, "bob", timeout=1, interval=0.05, settle=0.05
+            )
+        self.assertTrue(timed_out)
+        self.assertEqual((len(sent), result.messages), (1, []))
+        # At the start, for the message to carol, and at the timeout.
+        self.assertEqual(inbox.call_count, 3)
+
+    def test_unusable_pattern_or_home_is_an_error_not_a_crash(self):
+        with self.assertRaisesRegex(Error, "Invalid regular expression"):
+            self.store.search(self.session, "a{99999999999999}", regex=True)
+        with self.assertRaisesRegex(Error, "Could not resolve ~nosuchuser"):
+            Store("~nosuchuser/mail", self.root / "state")
+        loop = self.root / "loop"
+        loop.symlink_to(loop)
+        with self.assertRaises((Error, OSError)):
+            Store(loop, self.root / "state").new("loop", "Goal")
+
     def test_message_directory_symlink_is_rejected(self):
         outside = self.root / "outside"
         outside.mkdir()

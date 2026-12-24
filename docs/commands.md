@@ -53,6 +53,10 @@ runs, including messages that arrived after your last `inbox` or `wait`, and
 prints the IDs it acknowledged. To acknowledge only what you read, pass those
 IDs. An empty inbox exits `0` with no text, or `[]` with `--json`.
 
+If your locale does not use UTF-8, text output escapes the characters that the
+locale cannot show, for example `\u2192` for an arrow. JSON output is plain ASCII
+then, with the same content.
+
 `--thread` and `tree` take the ID of the thread's first message, shown as
 `thread` in every message. `reply` prints the ID of the new message, which is a
 different one. Passing that ID exits `2` and names the thread to use. An ID that

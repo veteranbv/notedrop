@@ -45,7 +45,7 @@ commit SHAs for external actions and `@sha256:<64-hex>` digests for
 `workflow_run`. `check_tla.py` runs TLC model checking on every `.tla`/`.cfg`
 specification pair under `specs/` (`MessagePublication.tla`, `QuorumWait.tla`,
 `ReadReceiptLifecycle.tla`, `ReviewGateContract.tla`, `SessionAndAttach.tla`,
-and `WaitAndSettle.tla`). `QuorumWait.tla` models quorum `wait --expect`
+`WaitAndSettle.tla`, and `WaitClaim.tla`). `QuorumWait.tla` models quorum `wait --expect`
 across two expected peers plus optional unrelated or unreadable files,
 verifying zero-ack (`QuorumWaitNeverAcknowledges`), full-quorum exit `0`
 (`Exit0RequiresFullQuorum`), non-swallowed warnings when a conflict or corrupt

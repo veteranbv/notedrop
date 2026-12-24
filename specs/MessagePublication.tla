@@ -1,9 +1,8 @@
 ---- MODULE MessagePublication ----
-\* @sync-commit: 8dbe866ad4a076d8fff1abce7df9966b1acc8390
 \* @covers: notedrop/store.py
 \* @covers: notedrop/fs.py
 \* Payloads abstract normalized records (notedrop/store.py:95-102).
-\* Private staging and linking follow notedrop/fs.py:392-457.
+\* Private staging and linking follow notedrop/fs.py:415-480.
 \* Fixed-design TLA+ model for notedrop message publication and --key idempotency.
 \* Fixes verified here:
 \* 1. Store.scan() (notedrop/store.py:733): deduplicate records with identical semantic fields

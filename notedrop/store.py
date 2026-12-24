@@ -1875,7 +1875,7 @@ class Store:
                 raise Error(f"Regular expression exceeds {REGEX_PATTERN_LIMIT} characters")
             try:
                 pattern = re.compile(query, flags)
-            except re.error as exc:
+            except (re.error, OverflowError) as exc:
                 raise Error(f"Invalid regular expression: {exc}") from exc
 
             def matcher(text: str) -> bool:

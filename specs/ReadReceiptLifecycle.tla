@@ -1,10 +1,9 @@
 ---- MODULE ReadReceiptLifecycle ----
-\* @sync-commit: 8dbe866ad4a076d8fff1abce7df9966b1acc8390
 \* @covers: notedrop/store.py
 \* @covers: notedrop/fs.py
 \* Fixed-design TLA+ model of notedrop read-receipt lifecycle.
 \* Not modeled: signals. The receipt directory is reached through fs.directory()
-\* (notedrop/fs.py:169-193), which never closes one descriptor twice when interrupted.
+\* (notedrop/fs.py:173-197), which never closes one descriptor twice when interrupted.
 \* Fixes verified here:
 \* 1. Store._ack_with_snapshot() (notedrop/store.py:1448-1493):
 \*    - Pre-validate all existing receipt paths in `dict.fromkeys(message_ids)` via
