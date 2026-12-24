@@ -1,19 +1,21 @@
 ---- MODULE WaitAndSettle ----
-\* @sync-commit: cac7355eabcfc2f6f6dbb73d3e191066bb9cd92c
+\* @sync-commit: d91f14f54bd7268164c0a623cf9697bcdd9d8aa5
 \* @covers: notedrop/store.py
 \* @covers: notedrop/cli.py
 \* The two readable files stand for different expected peers after filtering.
-\* Terminal states commit the result before output (notedrop/cli.py:1913-1940).
-\* A missing session fails before any wait state is entered (notedrop/cli.py:1688).
-\* A reader that closes stdout does not change that result (notedrop/cli.py:2034-2044).
+\* Terminal states commit the result before output (notedrop/cli.py:1917-1944).
+\* A missing session fails before any wait state is entered (notedrop/cli.py:1690).
+\* A --thread value that is a reply's own ID also fails outside this model (notedrop/store.py:1113).
+\* That can only happen while no message matches, so it never discards a result.
+\* A reader that closes stdout does not change that result (notedrop/cli.py:2038-2048).
 \* Fixed-design TLA+ model of notedrop `wait` (exit codes 0/3/4/130/143).
 \* Fixes verified here:
-\* 1. notedrop/store.py:1368-1375 (MsgSettleInbox): when result.messages becomes empty during
+\* 1. notedrop/store.py:1386-1393 (MsgSettleInbox): when result.messages becomes empty during
 \*    message settle (concurrent ack or conflict copy arriving for m1), do NOT
 \*    blindly execute `known_warnings.update(result.warnings)`. Fall through to
 \*    the new-warning check so newly arrived conflicts / malformed files settle
 \*    and wake `wait` with exit code 3 instead of being swallowed forever.
-\* 2. notedrop/store.py:1387-1393 (WarnSettleTruncatedByDeadline): if remaining < settle_window,
+\* 2. notedrop/store.py:1405-1411 (WarnSettleTruncatedByDeadline): if remaining < settle_window,
 \*    sleep remaining and invoke `_final_timeout_check()` (exit 0 or exit 4 timeout),
 \*    never returning premature exit 3 after an incomplete settle window.
 
@@ -194,7 +196,7 @@ MsgSettleFP ==
                    hasDeadline, deadlinePassed, settleTruncated, exitCode,
                    deliveredMsg, waitWroteReceipt>>
 
-\* FIXED notedrop/store.py:1368-1375: do NOT swallow new warnings into known_warnings!
+\* FIXED notedrop/store.py:1386-1393: do NOT swallow new warnings into known_warnings!
 MsgSettleInbox ==
     /\ pc = "msg_settle_inbox"
     /\ IF Ready THEN
@@ -235,7 +237,7 @@ WarnSettleFullSleep ==
                    attempt, hasDeadline, deadlinePassed, exitCode, deliveredMsg,
                    waitWroteReceipt>>
 
-\* FIXED notedrop/store.py:1387-1393: if remaining < settle_window, sleep remaining and run
+\* FIXED notedrop/store.py:1405-1411: if remaining < settle_window, sleep remaining and run
 \* _final_timeout_check() (exit 0 if readable by deadline, else exit 4 timeout).
 WarnSettleTruncatedByDeadline ==
     /\ pc = "warn_settling"

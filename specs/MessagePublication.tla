@@ -1,5 +1,5 @@
 ---- MODULE MessagePublication ----
-\* @sync-commit: cac7355eabcfc2f6f6dbb73d3e191066bb9cd92c
+\* @sync-commit: d91f14f54bd7268164c0a623cf9697bcdd9d8aa5
 \* @covers: notedrop/store.py
 \* @covers: notedrop/fs.py
 \* Payloads abstract normalized records (notedrop/store.py:95-102).
@@ -10,7 +10,7 @@
 \*    (id, session, from, to, thread, in_reply_to, kind, subject, refs, meta, body)
 \*    treating v2 as v3 with empty meta and using min(ts) instead of marking timestamp-skew retries as conflicted.
 \*    Any difference in semantic fields STILL marks the ID as conflicted.
-\* 2. Store.send_with_warnings() (notedrop/store.py:1026-1069):
+\* 2. Store.send_with_warnings() (notedrop/store.py:1028-1071):
 \*    - On FileExistsError, re-scan the session (checking all copies + existing["id"] == message_id)
 \*      instead of reading only canonical <id>.json.
 \*    - After publish() for keyed sends, rescan if other entries changed that no conflicting copy arrived
