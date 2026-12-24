@@ -1,9 +1,9 @@
 ---- MODULE QuorumWait ----
-\* @sync-commit: cac7355eabcfc2f6f6dbb73d3e191066bb9cd92c
+\* @sync-commit: d91f14f54bd7268164c0a623cf9697bcdd9d8aa5
 \* @covers: notedrop/store.py
 \* @covers: notedrop/cli.py
-\* Quorum and final timeout scan in notedrop/store.py:1291-1344.
-\* Partial output and missing peers in notedrop/cli.py:1913-1940.
+\* Quorum and final timeout scan in notedrop/store.py:1309-1362.
+\* Partial output and missing peers in notedrop/cli.py:1917-1944.
 \* Permanent TLA+ model of notedrop quorum `wait --expect P1,P2` (exit codes 0/3/4/130/143).
 \* Models Store.wait(..., expect={"P1", "P2"}) with two expected peers plus an optional
 \* unrelated/unreadable file, baseline fp-before-inbox ordering, quorum settle, warning

@@ -53,6 +53,11 @@ runs, including messages that arrived after your last `inbox` or `wait`, and
 prints the IDs it acknowledged. To acknowledge only what you read, pass those
 IDs. An empty inbox exits `0` with no text, or `[]` with `--json`.
 
+`--thread` and `tree` take the ID of the thread's first message, shown as
+`thread` in every message. `reply` prints the ID of the new message, which is a
+different one. Passing that ID exits `2` and names the thread to use. An ID that
+no local message mentions is accepted, since its thread may not have synced yet.
+
 ## Multiline messages and files
 
 Use `--stdin` to preserve line breaks. Quote the heredoc delimiter (`'NOTE'`)

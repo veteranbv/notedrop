@@ -877,6 +877,8 @@ class Store:
             checked(parent, ID, "parent message ID")
             if thread is None:
                 raise Error("A reply must specify its thread")
+        elif thread is not None:
+            self.check_thread(self.scan(session).messages, thread)
 
         if attachments is None:
             attachment_paths = []
@@ -1108,6 +1110,21 @@ class Store:
         return not direct_only and "all" in to_list and message["from"] != reader
 
     @staticmethod
+    def check_thread(messages, thread):
+        """Refuse the ID of a later message in a thread, which would silently match nothing.
+
+        An unknown ID is allowed, because the messages of that thread may still be syncing.
+        """
+        if thread is None or any(m["thread"] == thread for m in messages):
+            return
+        message = next((m for m in messages if m["id"] == thread), None)
+        if message is not None:
+            raise Error(
+                f"{thread} is a message in thread {message['thread']}, not a thread ID; "
+                f"use {message['thread']}"
+            )
+
+    @staticmethod
     def filter_messages(
         messages, *, kinds=None, sender=None, thread=None, meta=None, since_ms=None, tail=None
     ):
@@ -1216,6 +1233,7 @@ class Store:
         meta_filter = meta_dict(meta) if meta is not None else None
         self._receipt_parts(session, reader)
         result = self.scan(session)
+        self.check_thread(result.messages, thread)
         addressed = [m for m in result.messages if self.addressed(m, reader, direct_only)]
         addressed = self.filter_messages(
             addressed,
@@ -1498,6 +1516,7 @@ class Store:
         meta_filter = meta_dict(meta) if meta is not None else None
         parts = self._receipt_parts(session, reader)
         result = self.scan(session)
+        self.check_thread(result.messages, thread)
         addressed = [m for m in result.messages if self.addressed(m, reader, direct_only)]
         addressed = self.filter_messages(
             addressed, kinds=kinds, sender=sender, thread=thread, meta=meta_filter
@@ -1634,6 +1653,7 @@ class Store:
             alias(reader)
         record = self.metadata(session)
         snapshot = self.scan(session)
+        self.check_thread(snapshot.messages, thread)
         messages = (
             [m for m in snapshot.messages if m["thread"] == thread]
             if thread is not None
@@ -1715,6 +1735,7 @@ class Store:
 
         record = self.metadata(session)
         snapshot = self.scan(session)
+        self.check_thread(snapshot.messages, thread)
         warnings = list(snapshot.warnings)
         artifact_list, artifact_warnings = self.artifacts(session)
         warnings.extend(artifact_warnings)
@@ -1870,6 +1891,7 @@ class Store:
                 return needle in text.lower()
 
         snapshot = self.scan(session)
+        self.check_thread(snapshot.messages, thread)
         candidates = self.filter_messages(
             snapshot.messages,
             kinds=kinds,

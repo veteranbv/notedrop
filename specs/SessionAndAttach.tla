@@ -1,5 +1,5 @@
 ---- MODULE SessionAndAttach ----
-\* @sync-commit: cac7355eabcfc2f6f6dbb73d3e191066bb9cd92c
+\* @sync-commit: d91f14f54bd7268164c0a623cf9697bcdd9d8aa5
 \* @covers: notedrop/store.py
 \* @covers: notedrop/fs.py
 \* @covers: docs/protocol.md
@@ -9,7 +9,7 @@
 \* 1. Store.metadata() / Store.sessions() (notedrop/store.py:657-697): verify `messages/` directory
 \*    exists via `directory(..., "messages")` (O_DIRECTORY|O_NOFOLLOW) before accepting a
 \*    session as valid (matching docs/protocol.md:27-29).
-\* 2. Store.send_with_warnings() (notedrop/store.py:893-999): BEFORE publishing any attachment,
+\* 2. Store.send_with_warnings() (notedrop/store.py:895-1001): BEFORE publishing any attachment,
 \*    (a) verify `messages/` exists, (b) pre-check existing artifacts for digest conflicts,
 \*    and (c) if --key is set, check via non-following stat/read whether `<keyed_id>.json`
 \*    already exists as a corrupt/conflicting file before publication. A later crash or race can orphan artifacts.
