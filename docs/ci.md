@@ -96,8 +96,9 @@ fork PRs and contract-doc changes never qualify) and
 `dependabot_minor_or_patch` (non-`.github/` manifest updates where
 every commit is authored by exact Dependabot identity and committed by
 Dependabot or GitHub's `noreply@github.com` web-flow committer, and every
-SemVer bump in the PR title is a non-breaking minor/patch bump, with `0.x`
-restricted to patch updates).
+SemVer bump is a non-breaking minor/patch bump, with `0.x` restricted to
+patch updates; the versions come from the PR title or, for a group, from
+Dependabot's commit message).
 
 The gate also rejects AI attribution lines (such as `Co-Authored-By` or
 "Generated with" naming an AI tool) in commits, the PR title, and the PR
