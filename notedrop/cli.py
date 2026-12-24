@@ -654,6 +654,14 @@ def _stdout_is_utf8():
     return not encoding or codecs.lookup(encoding).name == "utf-8"
 
 
+def _as_stdout_shows(text):
+    """Apply the escapes of a stdout that is not UTF-8, so a byte limit counts them too."""
+    if _stdout_is_utf8():
+        return text
+    encoding, errors = sys.stdout.encoding, sys.stdout.errors
+    return text.encode(encoding, errors).decode(encoding, errors)
+
+
 def _json_dumps(value, *, sort_keys=False):
     """Serialize JSON preserving readable UTF-8 while escaping terminal/LLM stealth chars.
 
@@ -944,7 +952,7 @@ def _render_brief_state(state, now_ms, note=""):
     out = "\n".join(lines)
     if note:
         out += note
-    return out
+    return _as_stdout_shows(out)
 
 
 def _shrink_md_list(state, key, now_ms, note, max_bytes, *, keep_end):

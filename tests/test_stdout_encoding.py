@@ -71,13 +71,20 @@ class StdoutEncodingTest(unittest.TestCase):
             self.assertEqual(cli.main(["whoami"]), 0)
         self.assertEqual(stream.errors, "strict")
 
-    def test_brief_json_counts_the_bytes_it_prints(self):
+    def test_brief_counts_the_bytes_it_prints(self):
+        self.env["NOTEDROP_SESSION"] = self.run_cli("utf-8", "new", "long", BODY * 200).strip()
         for _ in range(4):
             self.run_cli("utf-8", "--as", "al", "send", "bo", "--stdin", body=BODY * 200)
-        for encoding in ("ascii", "utf-8"):
-            output = self.run_cli(encoding, "--as", "bo", "brief", "--json", "--max-bytes", "4000")
-            json.loads(output)
-            self.assertLessEqual(len(output.encode()), 4000)
+        for encoding in ("ascii", "ascii:xmlcharrefreplace", "latin-1", "utf-8"):
+            for limit in (512, 700, 4000, 16000):
+                for form in ((), ("--json",)):
+                    with self.subTest(encoding=encoding, limit=limit, form=form):
+                        output = self.run_cli(
+                            encoding, "--as", "bo", "brief", "--max-bytes", str(limit), *form
+                        )
+                        self.assertLessEqual(len(output.encode()), limit)
+                        if form:
+                            json.loads(output)
 
 
 if __name__ == "__main__":
