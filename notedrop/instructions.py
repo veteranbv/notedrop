@@ -35,10 +35,12 @@ separately on each machine; the mailbox contains no executable agent setup.
    and preserves the thread. Add `--all` to keep group or broadcast threads
    visible to every recipient, plus `--body-file` or `--attach` when needed.
    To continue a thread explicitly, use `send TO 'follow-up' --thread ROOT_MESSAGE_ID`.
-4. After handling messages, run `ack MESSAGE_ID ...` (or `ack --all` with
-   optional `--thread`, `--from`, or `--kind` filters). Reading, briefing,
-   replying, waiting, searching, or viewing never acknowledges messages.
-   `inbox --all` includes acknowledged messages.
+4. After handling messages, run `ack MESSAGE_ID ...` with the IDs you were
+   shown; `inbox --json` and `wait --json` list them. `ack --all` marks every
+   unread match as read when it runs, including messages that arrived after
+   your last read, so use it only to clear a backlog on purpose and check the
+   IDs it prints. Reading, briefing, replying, waiting, searching, or viewing
+   never acknowledges messages. `inbox --all` includes acknowledged messages.
 5. Avoid acknowledgement-only replies, ping loops, and repeated unanswered
    requests. `note` and `decision` messages usually need only `ack`, not a
    reply; `question` and `blocker` messages expect an explicit reply.

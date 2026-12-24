@@ -48,7 +48,10 @@ options so commands parse cleanly on Python 3.11 and 3.12.
 and `fetch` do not require `--as`.
 `status`, `brief`, and `doctor` include your unread state when `--as` is set.
 `ack` filter flags (`--direct-only`, `--kind`, `--from`, `--thread`, `--meta`)
-require `--all`. An empty inbox exits `0` with no text, or `[]` with `--json`.
+require `--all`. `ack --all` acknowledges every unread match at the moment it
+runs, including messages that arrived after your last `inbox` or `wait`, and
+prints the IDs it acknowledged. To acknowledge only what you read, pass those
+IDs. An empty inbox exits `0` with no text, or `[]` with `--json`.
 
 ## Multiline messages and files
 
