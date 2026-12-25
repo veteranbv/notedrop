@@ -3,6 +3,7 @@
 import argparse
 import codecs
 import contextlib
+import io
 import json
 import os
 import re
@@ -2043,10 +2044,39 @@ def _interrupt(signum, _frame):
     raise _Terminated()
 
 
+class _Nothing(io.RawIOBase):
+    """Read as empty and drop what is written. `tail -f` can run for days, so keep nothing."""
+
+    def readable(self):
+        return True
+
+    def writable(self):
+        return True
+
+    def readinto(self, _buffer):
+        return 0
+
+    def write(self, data):
+        return len(data)
+
+
+def _replace_closed_streams():
+    """Put a stream that does nothing in place of one that the caller closed, as in `2>&-`.
+
+    Python sets such a stream to None. A warning printed to None goes to stdout instead, into
+    the JSON, and flushing None fails after a message is already published.
+    """
+    for name in ("stdin", "stdout", "stderr"):
+        if getattr(sys, name) is None:
+            setattr(sys, name, io.TextIOWrapper(_Nothing(), encoding="utf-8"))
+
+
 def main(argv=None):
     if sys.version_info < (3, 11):
         print("notedrop requires Python 3.11+", file=sys.stderr)
         return 2
+    if argv is None:
+        _replace_closed_streams()
     previous = {}
     try:
         if threading.current_thread() is threading.main_thread():
