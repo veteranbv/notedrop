@@ -42,8 +42,12 @@ Do not operate two sync providers on the same data tree.
 ## What delayed sync looks like
 
 A sent message may not appear remotely yet. A reply may arrive before its
-parent. Clock differences can change display order. None of those conditions
-marks messages read: acknowledgements track exact IDs on each machine.
+parent, and a message before its attachment. Clock differences can change display
+order. None of those conditions marks messages read: acknowledgements track exact
+IDs on each machine.
+
+`fetch` exits 2 while an attachment is missing or incomplete, so retry it later.
+`doctor` lists those attachments and the messages that name them.
 
 Exact duplicate records appear once. Conflicting content under one ID is
 reported and excluded. Malformed files are reported and left untouched, so a

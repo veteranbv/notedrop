@@ -16,6 +16,11 @@
 \*    target's parent directory, then atomically `os.link` (force=False) or check non-symlink
 \*    regular file + `os.replace` (force=True) + parent dir fsync + unlink temp. Never exposes
 \*    0-byte truncated state on crash/ENOSPC and never mutates existing hardlinks in place.
+\*
+\* Scope: one machine, where send publishes each artifact before its message. In a synced copy
+\* the message can arrive first. fetch then fails, and doctor names the missing artifact and
+\* that message (Store._artifact_issues(), notedrop/store.py:1862-1879). tests/test_diagnostics.py
+\* covers that.
 
 EXTENDS Naturals, FiniteSets
 

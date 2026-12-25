@@ -28,7 +28,7 @@ from .fs import (
     touch_exclusive,
     try_claim,
 )
-from .instructions import AGENT_GUIDE
+from .instructions import AGENT_GUIDE, is_agent_guide
 
 BODY_LIMIT = 64 * 1024
 SUBJECT_LIMIT = 200
@@ -1027,14 +1027,20 @@ class Store:
                 try:
                     publish(fd, f"{message_id}.json", json_bytes(message))
                     if validated_key is not None:
-                        post_fp = dir_fingerprint(fd, ".json")
-                        other_changed = existing_snap._file_entries is None or any(
-                            entry[0] != f"{message_id}.json"
-                            and entry not in existing_snap._file_entries
-                            for entry in post_fp
-                        )
-                        if other_changed:
-                            post_snap = self.scan(session)
+                        try:
+                            post_fp = dir_fingerprint(fd, ".json")
+                            other_changed = existing_snap._file_entries is None or any(
+                                entry[0] != f"{message_id}.json"
+                                and entry not in existing_snap._file_entries
+                                for entry in post_fp
+                            )
+                            post_snap = self.scan(session) if other_changed else None
+                        except (Error, OSError) as exc:
+                            raise Error(
+                                f"Published {message_id}, but could not check it for conflicts; "
+                                f"retry with the same key: {exc}"
+                            ) from exc
+                        if post_snap is not None:
                             if message_id in post_snap.conflicts:
                                 raise Error(
                                     f"Idempotency key {validated_key!r} refers to conflicted "
@@ -1840,14 +1846,37 @@ class Store:
             with directory(self.home, "sessions", session, "artifacts") as fd:
                 data = read_bytes(fd, clean, ARTIFACT_LIMIT)
         except FileNotFoundError:
-            raise Error(f"Artifact not found: {clean!r}") from None
+            raise Error(
+                f"Artifact not found: {clean!r}; if it comes from another machine, "
+                "it may still be syncing"
+            ) from None
         expected_prefix = clean.split("-", 1)[0]
         actual_digest = hashlib.sha256(data).hexdigest()
         if not actual_digest.startswith(expected_prefix):
             raise Error(
-                f"Artifact {clean!r} failed digest verification; file may be truncated or corrupted"
+                f"Artifact {clean!r} failed digest verification; "
+                "it may still be syncing, or the file is damaged"
             )
         return data
+
+    def _artifact_issues(self, session, messages, listed, reported):
+        """Name artifacts that are damaged, or that a message refers to but are not here."""
+        attached = {}
+        for message in messages:
+            for ref in message_refs(message):
+                name = ref.removeprefix("artifact:")
+                if name != ref and ARTIFACT_NAME.fullmatch(name):
+                    attached.setdefault(name, message["id"])
+        issues = []
+        for name in sorted({item["name"] for item in listed} | attached.keys()):
+            if any(issue.startswith(f"artifact {name!r}: ") for issue in reported):
+                continue
+            try:
+                self.fetch_artifact(session, name)
+            except (Error, OSError) as exc:
+                source = f" (attached to message {attached[name]})" if name in attached else ""
+                issues.append(f"{exc}{source}")
+        return issues
 
     def search(
         self,
@@ -1957,9 +1986,10 @@ class Store:
             except (Error, OSError) as exc:
                 report["issues"].append(f"AGENTS.md: {exc}")
             else:
-                if guide_bytes != AGENT_GUIDE.encode():
+                if not is_agent_guide(guide_bytes):
                     report["issues"].append(
-                        "AGENTS.md differs from this notedrop installation's AGENT_GUIDE"
+                        "AGENTS.md differs from every guide this notedrop version knows; "
+                        "it was modified or written by a newer version"
                     )
 
         with directory(self.home, "sessions", session, "messages") as fd:
@@ -1970,7 +2000,8 @@ class Store:
         try:
             with directory(self.home, "sessions", session, "artifacts") as fd:
                 for name in sorted(os.listdir(fd)):
-                    if name.endswith(".tmp"):
+                    # An attached file may itself be called something.tmp.
+                    if name.endswith(".tmp") and not ARTIFACT_NAME.fullmatch(name):
                         report["tmp_files"].append(f"artifacts/{name}")
         except FileNotFoundError:
             pass
@@ -1987,6 +2018,9 @@ class Store:
         else:
             report["artifact_count"] = len(artifact_list)
             report["issues"].extend(artifact_warnings)
+            report["issues"].extend(
+                self._artifact_issues(session, snapshot.messages, artifact_list, artifact_warnings)
+            )
 
         if reader is not None:
             parts = self._receipt_parts(session, reader)

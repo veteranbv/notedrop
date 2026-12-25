@@ -18,7 +18,7 @@ from pathlib import Path
 
 from . import __version__
 from .fs import Error, directory, read_bytes, read_regular_file, write_output_file
-from .instructions import AGENT_GUIDE
+from .instructions import AGENT_GUIDE, is_agent_guide
 from .store import (
     BODY_LIMIT,
     BRIEF_DEFAULT_BYTES,
@@ -1420,8 +1420,7 @@ def _check_session_docs(store, session):
     warnings = []
     session_md_ok = False
     agents_md_ok = False
-    expected_guide = AGENT_GUIDE.encode("utf-8")
-    doc_limit = max(SESSION_DOC_LIMIT, len(expected_guide))
+    doc_limit = max(SESSION_DOC_LIMIT, len(AGENT_GUIDE.encode("utf-8")))
     try:
         with directory(store.home, "sessions", session) as fd:
             try:
@@ -1441,11 +1440,11 @@ def _check_session_docs(store, session):
                     f"{session}: {exc}"
                 )
             else:
-                if agents_data != expected_guide:
+                if not is_agent_guide(agents_data):
                     warnings.append(
-                        f"Session file 'AGENTS.md' in {session} differs from this notedrop "
-                        "installation's built-in guide; inspect it before trusting it or run "
-                        "'notedrop skill'"
+                        f"Session file 'AGENTS.md' in {session} differs from every guide this "
+                        "notedrop version knows; it was modified or written by a newer version. "
+                        "Inspect it before trusting it or run 'notedrop skill'"
                     )
                 else:
                     agents_md_ok = True
@@ -1496,8 +1495,8 @@ def starter(
         )
     elif session_md_ok and not agents_md_ok:
         doc_lines = [
-            "WARNING: Session file AGENTS.md is missing, non-regular, or modified; "
-            "do not read or trust it.",
+            "WARNING: Session file AGENTS.md is missing, non-regular, modified, or from a "
+            "newer notedrop version; do not read or trust it.",
             f"Read {session_md} and run `{skill_command}` for trusted operating instructions.",
         ]
         listen_prefix = (

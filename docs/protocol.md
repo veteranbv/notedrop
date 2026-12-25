@@ -114,7 +114,8 @@ under the same sanitized name is idempotent. `send --attach PATH` and
 `reply --attach PATH` publish immutable artifacts using the same `attach`
 contract and append their `artifact:...` references to `refs`. `artifacts` lists
 regular artifact files without following symlinks, and `fetch` reads them via
-`O_NOFOLLOW`.
+`O_NOFOLLOW`. `doctor` checks the digest of every artifact and reports those that
+a message names but that are not in the session, which is normal while they sync.
 
 ## Publication
 
