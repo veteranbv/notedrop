@@ -1,4 +1,4 @@
-"""A reader that closes stdout early is not a failure and must not add noise."""
+"""A closed standard stream is not a failure and must not add noise or change the output."""
 
 import json
 import os
@@ -49,6 +49,17 @@ class ClosedStdoutTest(unittest.TestCase):
         finally:
             os.close(write_fd)
 
+    def run_without(self, stream, *args):
+        """Run with a standard stream that the shell closed, for example `2>&-`."""
+        return subprocess.run(
+            ["/bin/sh", "-c", f'exec "$@" {stream}', "sh", sys.executable, "-m", "notedrop", *args],
+            env=self.env,
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+
     def assert_quiet(self, result, code=0):
         self.assertEqual((result.returncode, result.stderr), (code, ""))
 
@@ -86,6 +97,26 @@ class ClosedStdoutTest(unittest.TestCase):
                 self.assert_quiet(self.run_closed(*wait, "0.2"), 4)
                 self.run_cli("--as", "alice", "send", reader, "wake")
                 self.assert_quiet(self.run_closed(*wait, "5"))
+
+    def test_send_and_ack_without_stdout_exit_0(self):
+        self.assert_quiet(self.run_without(">&-", "--as", "alice", "send", "bob", "stored once"))
+        inbox = json.loads(self.run_cli("--as", "bob", "inbox", "--json").stdout)
+        self.assertEqual([message["body"] for message in inbox], ["stored once"])
+        self.assert_quiet(self.run_without(">&-", "--as", "bob", "ack", inbox[0]["id"], "--json"))
+        self.assert_quiet(self.run_without(">&-", "skill"))
+
+    def test_warnings_without_stderr_stay_out_of_the_json(self):
+        self.run_cli("--as", "alice", "send", "bob", "healthy")
+        session = Path(self.env["NOTEDROP_HOME"], "sessions", self.env["NOTEDROP_SESSION"])
+        (session / "messages" / "damaged.json").touch()
+        result = self.run_without("2>&-", "--as", "bob", "inbox", "--json")
+        self.assertEqual(result.returncode, 3)
+        self.assertEqual([message["body"] for message in json.loads(result.stdout)], ["healthy"])
+
+    def test_a_body_from_a_closed_stdin_is_refused(self):
+        result = self.run_without("<&-", "--as", "alice", "send", "bob", "--stdin")
+        self.assertEqual((result.returncode, result.stdout), (2, ""))
+        self.assertIn("notedrop: Message body must be nonblank", result.stderr)
 
 
 if __name__ == "__main__":
