@@ -1,5 +1,7 @@
 """The self-contained operating guide copied into each new session."""
 
+import hashlib
+
 AGENT_GUIDE = """# Working in a notedrop session
 
 Notedrop is a plaintext shared-folder mailbox. It does not run a daemon or
@@ -117,3 +119,18 @@ Session changes and new findings belong in messages. The CLI computes `brief`,
 files; it does not maintain a shared writable index, participant list, or
 presence state.
 """
+
+# SHA-256 of each guide a release has written into sessions. When AGENT_GUIDE changes, add
+# its digest and keep the others, or sessions from older releases look tampered with.
+GUIDE_DIGESTS = frozenset(
+    {
+        "3dc80d6d503d0fadc5713fda56204e82becc6e0c82ee5720dc141a03565b035b",  # 0.2
+        "1e03c6a66a1792d091118dbf865a601aab1e9f48f8bd3f37825abc171097ec46",  # 0.3.0 to 0.4.0
+        "7ecba94d8ad54a6c396106bbd1ad219948a8e0f9389c2b3fd113558840aafde4",  # 0.4.1
+    }
+)
+
+
+def is_agent_guide(content: bytes) -> bool:
+    """Tell whether AGENTS.md holds an unmodified guide of this or an earlier release."""
+    return hashlib.sha256(content).hexdigest() in GUIDE_DIGESTS

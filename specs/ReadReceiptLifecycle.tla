@@ -5,13 +5,13 @@
 \* Not modeled: signals. The receipt directory is reached through fs.directory()
 \* (notedrop/fs.py:173-197), which never closes one descriptor twice when interrupted.
 \* Fixes verified here:
-\* 1. Store._ack_with_snapshot() (notedrop/store.py:1448-1493):
+\* 1. Store._ack_with_snapshot() (notedrop/store.py:1454-1499):
 \*    - Pre-validate all existing receipt paths in `dict.fromkeys(message_ids)` via
 \*      `read_bytes(fd, mid, 0)` (ignoring FileNotFoundError) BEFORE creating any new
 \*      receipt file, eliminating partial mutations on deterministic invalid-receipt errors.
 \*    - Wrap receipt creation in `try: ... finally: os.fsync(fd)` so
 \*      any partial write created before an unexpected error is still fsynced.
-\* 2. Store.ack_matching() (`ack --all`, notedrop/store.py:1504-1531):
+\* 2. Store.ack_matching() (`ack --all`, notedrop/store.py:1510-1537):
 \*    - Identify invalid-receipt IDs during `_read_receipt_state`, keep their warnings,
 \*      and exclude them from the batch passed to `_ack_with_snapshot()` so one corrupt receipt does
 \*      not permanently wedge `ack --all` for other valid unread messages (while explicit

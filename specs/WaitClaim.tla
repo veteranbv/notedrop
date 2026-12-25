@@ -4,9 +4,9 @@
 \* The local lock behind "one wait per alias": two waits and two joins that name the same
 \* alias on one machine. The lock is flock() on `.claims/<alias>/`.
 \*
-\* 1. Store.wait() (notedrop/store.py:1324-1329) claims the lock with fs.try_claim()
+\* 1. Store.wait() (notedrop/store.py:1330-1335) claims the lock with fs.try_claim()
 \*    (notedrop/fs.py:208-221) and holds it exclusively until it ends. A second wait is refused.
-\* 2. Store.join_warnings() (notedrop/store.py:1163-1190) shares the lock for a moment to see
+\* 2. Store.join_warnings() (notedrop/store.py:1169-1196) shares the lock for a moment to see
 \*    whether a wait runs, and warns if it cannot.
 \*
 \* A probe blocks an exclusive attempt too. A wait that started during a join was refused with

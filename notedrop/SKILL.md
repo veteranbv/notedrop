@@ -82,7 +82,7 @@ ref=$(notedrop --session SESSION attach patch.diff)
 notedrop --session SESSION --as ALIAS send bob "Attached diff." --kind handoff --ref "$ref"
 ```
 
-Peers retrieve it safely with `notedrop --session SESSION fetch "$ref" -o patch.diff`.
+Peers retrieve it safely with `notedrop --session SESSION fetch "$ref" -o patch.diff`. On another machine the file can arrive after the message: if `fetch` exits `2` because it is missing or incomplete, retry it later.
 
 ## Multi-hour recovery & diagnostics
 
