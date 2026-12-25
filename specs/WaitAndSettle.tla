@@ -6,7 +6,7 @@
 \* A missing session fails before any wait state is entered (notedrop/cli.py:1716).
 \* A --thread value that is a reply's own ID also fails outside this model (notedrop/store.py:1119).
 \* That can only happen while no message matches, so it never discards a result.
-\* A reader that closes stdout does not change that result (notedrop/cli.py:2080-2090).
+\* A reader that closes stdout does not change that result (notedrop/cli.py:2096-2106).
 \* Fixed-design TLA+ model of notedrop `wait` (exit codes 0/3/4/130/143).
 \* Fixes verified here:
 \* 1. notedrop/store.py:1392-1399 (MsgSettleInbox): when result.messages becomes empty during

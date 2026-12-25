@@ -5,8 +5,12 @@ import os
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 import unittest
 from pathlib import Path
+from unittest import mock
+
+from notedrop import cli
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -117,6 +121,16 @@ class ClosedStdoutTest(unittest.TestCase):
         result = self.run_without("<&-", "--as", "alice", "send", "bob", "--stdin")
         self.assertEqual((result.returncode, result.stdout), (2, ""))
         self.assertIn("notedrop: Message body must be nonblank", result.stderr)
+
+    def test_output_to_a_closed_stream_is_not_kept(self):
+        with mock.patch.object(sys, "stdout", None):
+            cli._replace_closed_streams()
+            tracemalloc.start()
+            self.addCleanup(tracemalloc.stop)
+            for _ in range(200):
+                print("x" * 10_000, flush=True)
+            kept, _peak = tracemalloc.get_traced_memory()
+        self.assertLess(kept, 200_000)
 
 
 if __name__ == "__main__":
