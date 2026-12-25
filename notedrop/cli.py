@@ -641,6 +641,15 @@ def _md_code_span(value):
     return f"{fence}{text}{fence}"
 
 
+def _md_body_lines(text):
+    """Indent an untrusted body as a code block, so its own Markdown stays literal.
+
+    The body follows a "- " list item. Four spaces would only continue that item, so its
+    code block needs two more.
+    """
+    return ["      " + line for line in text.split("\n")]
+
+
 def _json_escape_match(match):
     cp = ord(match.group(0))
     if cp <= 0xFFFF:
@@ -808,7 +817,7 @@ def markdown(session, messages, warnings, thread=None):
         lines.append("")
         # Normalize CRLF and escape control chars so bare CR or ANSI cannot break out.
         body = safe_text(message["body"].replace("\r\n", "\n"))
-        lines.extend("    " + line for line in body.split("\n"))
+        lines.extend(_md_body_lines(body))
         lines.append("")
     return "\n".join(lines) + "\n"
 
@@ -925,9 +934,9 @@ def _render_brief_state(state, now_ms, note=""):
                 if "_safe_body" in item
                 else safe_text(item["body"].replace("\r\n", "\n"))
             )
-            lines.extend("    " + line for line in safe_body.split("\n"))
+            lines.extend(_md_body_lines(safe_body))
             if item.get("body_truncated"):
-                lines.append("    [body truncated]")
+                lines.extend(_md_body_lines("[body truncated]"))
             lines.append("")
 
     if state["unread"] is not None:
