@@ -1437,11 +1437,24 @@ raise SystemExit(cli.main())
         for forbidden in ("\x1b", "\x9b", "\u202e", "\U000e0041", "\ufe0f"):
             self.assertNotIn(forbidden, text)
         self.assertNotRegex(text, r"(?m)^# Fake Heading")
-        self.assertIn("    line1\n    line2\\r# Fake Heading\\x1b[31m", text)
+        self.assertIn("\n\n      line1\n      line2\\r# Fake Heading\\x1b[31m", text)
         # Subject and ref are fenced in dynamically sized inline code spans.
         self.assertIn("- Subject: ``![px](https://example.test/p.png) `code`", text)
         self.assertIn("- Refs: ```[link](https://example.test) ``tick``", text)
         self.assertFalse((self.root / "state").exists())
+
+    def test_markdown_bodies_are_code_blocks_inside_their_list_item(self):
+        # A body follows a "- " item, whose content starts in column 3. A code block needs four
+        # more spaces than that. With four in all, CommonMark renders the body as Markdown.
+        body = "# Not a heading\n\n<b>not bold</b>\n" + "x" * 2000
+        self.run_cli("--as", "alice", "send", "bob", "--kind", "question", "--stdin", data=body)
+        shown = r"(?m)^- .*\n\n {6}# Not a heading\n {6}\n {6}<b>not bold</b>\n {6}x+"
+        self.assertRegex(self.run_cli("export").stdout, shown + "$")
+        self.assertRegex(self.run_cli("brief").stdout, shown + "$")
+        self.assertRegex(
+            self.run_cli("--as", "bob", "brief", "--max-bytes", "2500").stdout,
+            shown + r"\.\.\.\n {6}\[body truncated\]$",
+        )
 
     def test_parse_since_bounds_durations_and_iso_timestamps(self):
         for bad_since in (
