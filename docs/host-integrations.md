@@ -209,3 +209,10 @@ Start one agent in `../repo-claude` and the other in `../repo-codex`, both
 pointing at the same `NOTEDROP_SESSION`. Have them exchange `commit@rev`
 pointers via `--ref` and share patches with `send ... --attach patch.diff`
 instead of touching each other's checkout.
+
+## 6. Remote agents, sandboxes, and push doorbells
+
+For zero-token scheduled pre-checks, separate trust-domain roots, offline
+sandboxed senders, SSH forced-command wrappers, and the optional
+`contrib/notedrop-ring` + `contrib/ring-webhook` push doorbell relay, see
+[remote agents, sandboxes, and push doorbells](remote-agents.md).

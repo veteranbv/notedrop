@@ -1,0 +1,1826 @@
+#!/usr/bin/env python3
+"""Event-driven doorbell relay for notedrop (zero networking, local SQLite WAL ledger).
+
+Polls a pinned `notedrop` CLI binary with read-only `inbox --all --summary --json`,
+coalesces new `(session, message_id)` arrivals, and invokes a fixed-argv hook command
+with strictly opaque JSON on stdin:
+
+    {"event":"notedrop.wake","v":1,"event_id":"<32-hex>"}
+
+Never calls `notedrop ack`, never reads or writes agent `NOTEDROP_STATE_HOME`, never
+performs network I/O itself, and never stores message content in its ledger or logs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import errno
+import fcntl
+import hashlib
+import json
+import math
+import os
+import random
+import re
+import secrets
+import shutil
+import signal
+import sqlite3
+import stat
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+from datetime import UTC, datetime
+from pathlib import Path
+
+if sys.version_info < (3, 11):
+    print("notedrop-ring requires Python 3.11+", file=sys.stderr)
+    raise SystemExit(2)
+
+SCHEMA_VERSION = "1"
+ALIAS_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
+SESSION_RE = re.compile(r"\d{8}-\d{4}-[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?-[0-9a-f]{8}\Z")
+ID_RE = re.compile(r"[0-9a-f]{32}\Z")
+VALID_KINDS = frozenset({"note", "question", "handoff", "decision", "blocker", "closeout"})
+HOUR_SECONDS = 3600.0
+RING_RETENTION_SECONDS = 86400.0
+_SYS_RNG = random.SystemRandom()
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS batches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    state TEXT NOT NULL CHECK (
+        state IN ('collecting', 'ready', 'retrying', 'delivered', 'parked', 'revoked')
+    ),
+    event_id TEXT UNIQUE,
+    first_seen_ts REAL NOT NULL,
+    last_seen_ts REAL NOT NULL,
+    frozen_ts REAL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_retry_at REAL,
+    delivered_ts REAL,
+    parked_ts REAL,
+    revoked_ts REAL,
+    last_error_code INTEGER,
+    last_attempt_ts REAL
+);
+
+CREATE TABLE IF NOT EXISTS seen_messages (
+    session TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    first_seen_ts REAL NOT NULL,
+    origin TEXT NOT NULL CHECK (origin IN ('preexisting', 'live')),
+    batch_id INTEGER REFERENCES batches(id),
+    PRIMARY KEY (session, message_id)
+);
+
+CREATE TABLE IF NOT EXISTS ring_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ring_ts REAL NOT NULL,
+    batch_id INTEGER NOT NULL REFERENCES batches(id),
+    event_id TEXT NOT NULL,
+    exit_code INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_batches_state ON batches(state, next_retry_at, id);
+CREATE INDEX IF NOT EXISTS idx_seen_batch ON seen_messages(batch_id);
+CREATE INDEX IF NOT EXISTS idx_ring_events_ts ON ring_events(ring_ts);
+"""
+
+
+class RingError(Exception):
+    """Actionable configuration or operational error."""
+
+
+def _iso_utc(ts: float | None) -> str | None:
+    if ts is None:
+        return None
+    return datetime.fromtimestamp(ts, tz=UTC).isoformat().replace("+00:00", "Z")
+
+
+def _log(message: str) -> None:
+    print(f"notedrop-ring: {message}", file=sys.stderr, flush=True)
+
+
+def _stat_id(path: Path) -> tuple[int, int] | None:
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return (info.st_dev, info.st_ino)
+
+
+def _existing_ancestor_ids(path: Path) -> set[tuple[int, int]]:
+    ids: set[tuple[int, int]] = set()
+    for cand in (path, *path.parents):
+        sid = _stat_id(cand)
+        if sid is not None:
+            ids.add(sid)
+    return ids
+
+
+def _deepest_existing(path: Path) -> tuple[Path, tuple[str, ...]]:
+    missing: list[str] = []
+    cur = path
+    while True:
+        if _stat_id(cur) is not None:
+            return cur, tuple(reversed(missing))
+        parent = cur.parent
+        if parent == cur:
+            return cur, tuple(reversed(missing))
+        missing.append(cur.name)
+        cur = parent
+
+
+def _is_case_insensitive_dir(path: Path) -> bool:
+    base_id = _stat_id(path)
+    if base_id is None:
+        return False
+    for cand in (path, *path.parents):
+        cand_id = _stat_id(cand)
+        if cand_id is None or cand_id[0] != base_id[0]:
+            break
+        swapped = cand.name.swapcase()
+        if swapped != cand.name:
+            return _stat_id(cand.parent / swapped) == cand_id
+    return False
+
+
+def canonical_path(path: Path | str) -> Path:
+    """Resolve symlinks and canonicalize on-disk casing/normalization when supported."""
+    try:
+        resolved = Path(path).expanduser().resolve()
+    except RuntimeError as exc:
+        raise RingError(f"Could not resolve path {path!r}: {exc}") from exc
+    missing: list[str] = []
+    cur = resolved
+    while True:
+        try:
+            os.lstat(cur)
+            break
+        except OSError:
+            parent = cur.parent
+            if parent == cur:
+                return resolved
+            missing.append(cur.name)
+            cur = parent
+    canon = cur
+    getpath = getattr(fcntl, "F_GETPATH", None)
+    if getpath is not None:
+        try:
+            fd = os.open(cur, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            pass
+        else:
+            try:
+                raw = fcntl.fcntl(fd, getpath, b"\x00" * 1024).split(b"\x00", 1)[0]
+                if raw:
+                    canon = Path(os.fsdecode(raw))
+            except (OSError, ValueError):
+                pass
+            finally:
+                os.close(fd)
+    for part in reversed(missing):
+        if getpath is not None:
+            part = unicodedata.normalize("NFC", part)
+        canon = canon / part
+    return canon
+
+
+def paths_overlap(path_a: Path | str, path_b: Path | str) -> bool:
+    """Return True if path_a and path_b are equal or either contains the other."""
+    a = canonical_path(path_a)
+    b = canonical_path(path_b)
+    if a.is_relative_to(b) or b.is_relative_to(a):
+        return True
+    id_a = _stat_id(a)
+    if id_a is not None and id_a in _existing_ancestor_ids(b):
+        return True
+    id_b = _stat_id(b)
+    if id_b is not None and id_b in _existing_ancestor_ids(a):
+        return True
+    anc_a, tail_a = _deepest_existing(a)
+    anc_b, tail_b = _deepest_existing(b)
+    anc_a_id = _stat_id(anc_a)
+    if anc_a_id is not None and anc_a_id == _stat_id(anc_b) and _is_case_insensitive_dir(anc_a):
+        fa = tuple(unicodedata.normalize("NFC", part).casefold() for part in tail_a)
+        fb = tuple(unicodedata.normalize("NFC", part).casefold() for part in tail_b)
+        if fa[: len(fb)] == fb or fb[: len(fa)] == fa:
+            return True
+    return False
+
+
+def _ensure_not_symlink_or_dir(path: Path, label: str) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise RingError(f"Cannot inspect {label} {path}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise RingError(f"{label} must not be a symlink: {path}")
+    if stat.S_ISDIR(st.st_mode):
+        raise RingError(f"{label} must be a regular file, not a directory: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise RingError(f"{label} must be a regular file: {path}")
+
+
+def _ensure_private_dir(dir_path: Path, label: str) -> None:
+    """Ensure a dedicated 0700 state directory owned by the current user exists."""
+    home_dir: Path | None = None
+    with contextlib.suppress(RuntimeError):
+        home_dir = canonical_path(Path.home())
+    if dir_path == Path("/") or (home_dir is not None and dir_path == home_dir):
+        raise RingError(
+            f"{label} parent directory must be a dedicated private subdirectory, not {dir_path}"
+        )
+
+    missing: list[Path] = []
+    cur = dir_path
+    while True:
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            missing.append(cur)
+            parent = cur.parent
+            if parent == cur:
+                break
+            cur = parent
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            raise RingError(f"{label} directory path component is a symlink: {cur}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise RingError(f"{label} directory ancestor is not a directory: {cur}")
+        break
+
+    if not missing:
+        st = os.lstat(dir_path)
+        if st.st_mode & stat.S_ISVTX:
+            raise RingError(
+                f"{label} parent directory must be a dedicated private subdirectory, "
+                f"not sticky directory {dir_path}"
+            )
+        if st.st_uid != os.geteuid():
+            raise RingError(f"{label} parent directory is not owned by current user: {dir_path}")
+        if (st.st_mode & 0o077) != 0:
+            os.chmod(dir_path, 0o700)
+        return
+
+    for target in reversed(missing):
+        try:
+            os.mkdir(target, 0o700)
+        except FileExistsError:
+            st = os.lstat(target)
+            if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                msg = f"{label} directory component is not a directory: {target}"
+                raise RingError(msg) from None
+        os.chmod(target, 0o700)
+
+
+def _harden_ledger_files(ledger_path: Path) -> None:
+    """Ensure ledger DB and SQLite WAL/SHM sidecars are regular files with mode 0600."""
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        candidate = Path(f"{ledger_path}{suffix}")
+        try:
+            st = os.lstat(candidate)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise RingError(f"Ledger file is not a regular file: {candidate}")
+        if st.st_uid != os.geteuid():
+            raise RingError(f"Ledger file is not owned by current user: {candidate}")
+        if (st.st_mode & 0o777) != 0o600:
+            os.chmod(candidate, 0o600)
+
+
+def _atomic_write_json_0600(path: Path, payload: dict[str, object]) -> None:
+    _ensure_not_symlink_or_dir(path, "--health-file")
+    _ensure_private_dir(path.parent, "--health-file")
+    data = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    tmp_path: Path | None = None
+    for _ in range(16):
+        candidate = path.parent / f".{path.name}.{secrets.token_hex(8)}.tmp"
+        try:
+            fd = os.open(candidate, flags, 0o600)
+        except FileExistsError:
+            continue
+        tmp_path = candidate
+        try:
+            os.fchmod(fd, 0o600)
+            view = memoryview(data)
+            written = 0
+            while written < len(data):
+                written += os.write(fd, view[written:])
+            os.fsync(fd)
+        except BaseException:
+            os.close(fd)
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+            raise
+        os.close(fd)
+        break
+    else:
+        raise RingError(f"Failed to allocate temp file for {path}")
+
+    try:
+        os.replace(tmp_path, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise
+
+    try:
+        dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
+def _acquire_ledger_lock(ledger_path: Path) -> int:
+    """Acquire a non-blocking exclusive flock on <ledger>.lock (mode 0600)."""
+    lock_path = Path(f"{ledger_path}.lock")
+    _ensure_not_symlink_or_dir(lock_path, "ledger lock")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        os.close(fd)
+        if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+            msg = f"Ledger is locked by another notedrop-ring process: {ledger_path}"
+            raise RingError(msg) from exc
+        raise RingError(f"Could not lock ledger {ledger_path}: {exc}") from exc
+    return fd
+
+
+def _sqlite_uri(path: Path, mode: str) -> str:
+    encoded = str(path).replace("%", "%25").replace("?", "%3F").replace("#", "%23")
+    return f"file:{encoded}?mode={mode}"
+
+
+def _connect_ledger(ledger_path: Path, *, create: bool) -> sqlite3.Connection:
+    _ensure_not_symlink_or_dir(ledger_path, "--ledger")
+    if not create and not ledger_path.exists():
+        raise RingError(
+            f"Ledger does not exist: {ledger_path}; run with --enroll first to baseline mailbox"
+        )
+    if create:
+        _ensure_private_dir(ledger_path.parent, "--ledger")
+    old_umask = os.umask(0o077)
+    try:
+        if create:
+            conn = sqlite3.connect(str(ledger_path), timeout=5.0, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.executescript(SCHEMA_SQL)
+        else:
+            uri = _sqlite_uri(ledger_path, "rw")
+            conn = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA busy_timeout=5000")
+    except sqlite3.Error as exc:
+        raise RingError(f"Could not open ledger {ledger_path}: {exc}") from exc
+    finally:
+        os.umask(old_umask)
+    _harden_ledger_files(ledger_path)
+    return conn
+
+
+def _connect_ledger_readonly(ledger_path: Path) -> sqlite3.Connection:
+    _ensure_not_symlink_or_dir(ledger_path, "--ledger")
+    try:
+        uri = _sqlite_uri(ledger_path, "ro")
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
+    except sqlite3.Error as exc:
+        raise RingError(f"Could not open ledger {ledger_path}: {exc}") from exc
+    return conn
+
+
+def _get_meta(conn: sqlite3.Connection) -> dict[str, str]:
+    rows = conn.execute("SELECT key, value FROM meta").fetchall()
+    return {str(r["key"]): str(r["value"]) for r in rows}
+
+
+def _set_meta(conn: sqlite3.Connection, updates: dict[str, str]) -> None:
+    conn.executemany(
+        "INSERT INTO meta(key, value) VALUES(?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        list(updates.items()),
+    )
+
+
+def _home_sha256(canonical_home: Path) -> str:
+    return hashlib.sha256(os.fsencode(canonical_home)).hexdigest()
+
+
+def _verify_enrolled(
+    conn: sqlite3.Connection,
+    expected_home_sha256: str,
+    expected_alias: str,
+    expected_scope: str,
+) -> dict[str, str]:
+    try:
+        meta = _get_meta(conn)
+    except sqlite3.Error as exc:
+        raise RingError(f"Ledger is uninitialized or corrupt: {exc}") from exc
+    if meta.get("enrolled") != "1" or meta.get("schema_version") != SCHEMA_VERSION:
+        raise RingError("Ledger is not enrolled; run with --enroll first")
+    if meta.get("resolved_home_sha256") != expected_home_sha256:
+        raise RingError(
+            "Ledger resolved_home_sha256 does not match --home; refusing to re-baseline silently"
+        )
+    if meta.get("alias") != expected_alias:
+        raise RingError(
+            f"Ledger alias {meta.get('alias')!r} does not match --as {expected_alias!r}"
+        )
+    if meta.get("scope") != expected_scope:
+        raise RingError(
+            f"Ledger scope {meta.get('scope')!r} does not match --scope {expected_scope!r}"
+        )
+    return meta
+
+
+def _clean_notedrop_env(ledger_path: Path) -> dict[str, str]:
+    """Strip all NOTEDROP_* env vars and point NOTEDROP_STATE_HOME to an unused disjoint path."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("NOTEDROP_")}
+    # `inbox --all` never reads or creates state_home, but Store.__init__ checks
+    # paths_overlap(state_home, home). Pointing outside --home avoids accidental overlap.
+    env["NOTEDROP_STATE_HOME"] = str(ledger_path.parent / ".notedrop-ring-unused-state")
+    return env
+
+
+def _clean_hook_env() -> dict[str, str]:
+    """Strip NOTEDROP_* env vars from hook environment while preserving user hook vars."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("NOTEDROP_")}
+
+
+def _parse_inbox_json(
+    raw_stdout: str, *, expected_session: str | None = None
+) -> set[tuple[str, str]]:
+    try:
+        parsed = json.loads(raw_stdout)
+    except ValueError as exc:
+        raise RingError("notedrop inbox returned invalid JSON") from exc
+    if not isinstance(parsed, list):
+        raise RingError("notedrop inbox JSON payload is not a list")
+    keys: set[tuple[str, str]] = set()
+    for item in parsed:
+        if not isinstance(item, dict):
+            raise RingError("notedrop inbox JSON item is not an object")
+        sess = item.get("session")
+        msg_id = item.get("id")
+        if not isinstance(sess, str) or not SESSION_RE.fullmatch(sess):
+            raise RingError("notedrop inbox JSON item missing valid session name")
+        if not isinstance(msg_id, str) or not ID_RE.fullmatch(msg_id):
+            raise RingError("notedrop inbox JSON item missing valid message id")
+        if expected_session is not None and sess != expected_session:
+            raise RingError("notedrop inbox JSON item session mismatch")
+        keys.add((sess, msg_id))
+    return keys
+
+
+def _count_stderr_lines(stderr_text: str) -> int:
+    return sum(1 for line in stderr_text.splitlines() if line.strip())
+
+
+def _scan_mailbox(
+    *,
+    notedrop_bin: str,
+    home_path: Path,
+    alias_name: str,
+    scope: str,
+    sessions: tuple[str, ...],
+    include_broadcasts: bool,
+    kind_csv: str | None,
+    timeout: float,
+    env: dict[str, str],
+) -> tuple[set[tuple[str, str]] | None, bool, int, bool]:
+    """Run read-only notedrop inbox scan(s).
+
+    Returns (discovered_keys_or_None, scan_ok, warnings_count, had_exit3).
+    Never logs message content.
+    """
+    if scope == "shared-root":
+        cmd = [
+            notedrop_bin,
+            "--home",
+            str(home_path),
+            "--as",
+            alias_name,
+            "inbox",
+            "--all-sessions",
+            "--all",
+            "--summary",
+            "--json",
+        ]
+        if include_broadcasts:
+            cmd.append("--include-broadcasts")
+        if kind_csv:
+            cmd.extend(["--kind", kind_csv])
+        try:
+            proc = subprocess.run(  # noqa: S603
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env=env,
+                shell=False,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            _log(f"scan error: notedrop timed out after {timeout:.1f}s")
+            return None, False, 1, False
+        except OSError as exc:
+            _log(f"scan error: failed to execute notedrop ({exc.strerror or type(exc).__name__})")
+            return None, False, 1, False
+
+        if proc.returncode not in (0, 3):
+            _log(f"scan error: notedrop inbox exited {proc.returncode}")
+            return None, False, 1, False
+
+        try:
+            keys = _parse_inbox_json(proc.stdout)
+        except RingError as exc:
+            _log(f"scan error: {exc}")
+            return None, False, 1, False
+
+        warnings_count = 0
+        had_exit3 = proc.returncode == 3
+        if had_exit3:
+            warnings_count = max(1, _count_stderr_lines(proc.stderr))
+            _log(f"scan warning: partial results (exit 3, {warnings_count} warning line(s))")
+        return keys, True, warnings_count, had_exit3
+
+    # scope == "enrolled-sessions"
+    all_keys: set[tuple[str, str]] = set()
+    any_succeeded = False
+    had_error = False
+    had_exit3 = False
+    warnings_count = 0
+
+    for sess in sessions:
+        cmd = [
+            notedrop_bin,
+            "--home",
+            str(home_path),
+            "--session",
+            sess,
+            "--as",
+            alias_name,
+            "inbox",
+            "--all",
+            "--summary",
+            "--json",
+        ]
+        if not include_broadcasts:
+            cmd.append("--direct-only")
+        if kind_csv:
+            cmd.extend(["--kind", kind_csv])
+        try:
+            proc = subprocess.run(  # noqa: S603
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env=env,
+                shell=False,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            _log(f"scan error: notedrop timed out after {timeout:.1f}s on an enrolled session")
+            had_error = True
+            warnings_count += 1
+            continue
+        except OSError as exc:
+            _log(f"scan error: failed to execute notedrop ({exc.strerror or type(exc).__name__})")
+            had_error = True
+            warnings_count += 1
+            continue
+
+        if proc.returncode not in (0, 3):
+            _log(f"scan error: notedrop inbox exited {proc.returncode} on an enrolled session")
+            had_error = True
+            warnings_count += 1
+            continue
+
+        try:
+            keys = _parse_inbox_json(proc.stdout, expected_session=sess)
+        except RingError as exc:
+            _log(f"scan error: {exc}")
+            had_error = True
+            warnings_count += 1
+            continue
+
+        any_succeeded = True
+        all_keys.update(keys)
+        if proc.returncode == 3:
+            had_exit3 = True
+            w = max(1, _count_stderr_lines(proc.stderr))
+            warnings_count += w
+            _log(
+                f"scan warning: partial results on an enrolled session "
+                f"(exit 3, {w} warning line(s))"
+            )
+
+    if not any_succeeded and had_error:
+        return None, False, warnings_count, had_exit3
+    return all_keys, not had_error, warnings_count, had_exit3
+
+
+def _batch_has_enrolled_session(
+    conn: sqlite3.Connection, batch_id: int, enrolled_set: frozenset[str]
+) -> bool:
+    rows = conn.execute(
+        "SELECT DISTINCT session FROM seen_messages WHERE batch_id = ?", (batch_id,)
+    ).fetchall()
+    return any(str(row["session"]) in enrolled_set for row in rows)
+
+
+def _ingest_new_keys(conn: sqlite3.Connection, discovered: set[tuple[str, str]], now: float) -> int:
+    if not discovered:
+        return 0
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        new_keys: list[tuple[str, str]] = []
+        for sess, msg_id in sorted(discovered):
+            row = conn.execute(
+                "SELECT 1 FROM seen_messages WHERE session = ? AND message_id = ?",
+                (sess, msg_id),
+            ).fetchone()
+            if row is None:
+                new_keys.append((sess, msg_id))
+        if not new_keys:
+            conn.execute("COMMIT")
+            return 0
+
+        collecting = conn.execute(
+            "SELECT id, first_seen_ts FROM batches WHERE state = 'collecting' ORDER BY id ASC LIMIT 1"
+        ).fetchone()
+        if collecting is None:
+            cur = conn.execute(
+                "INSERT INTO batches (state, first_seen_ts, last_seen_ts, attempts) "
+                "VALUES ('collecting', ?, ?, 0)",
+                (now, now),
+            )
+            batch_id = int(cur.lastrowid)
+        else:
+            batch_id = int(collecting["id"])
+            first_seen = min(float(collecting["first_seen_ts"]), now)
+            conn.execute(
+                "UPDATE batches SET first_seen_ts = ?, last_seen_ts = ? WHERE id = ?",
+                (first_seen, now, batch_id),
+            )
+
+        conn.executemany(
+            "INSERT INTO seen_messages (session, message_id, first_seen_ts, origin, batch_id) "
+            "VALUES (?, ?, ?, 'live', ?)",
+            [(sess, msg_id, now, batch_id) for sess, msg_id in new_keys],
+        )
+        conn.execute("COMMIT")
+        return len(new_keys)
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def _freeze_collecting_batches(
+    conn: sqlite3.Connection,
+    *,
+    now: float,
+    settle_seconds: float,
+    max_wait_seconds: float,
+    scope: str,
+    enrolled_set: frozenset[str],
+) -> int:
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        rows = conn.execute(
+            "SELECT id, first_seen_ts, last_seen_ts FROM batches "
+            "WHERE state = 'collecting' ORDER BY id ASC"
+        ).fetchall()
+        frozen = 0
+        for row in rows:
+            batch_id = int(row["id"])
+            first_seen = float(row["first_seen_ts"])
+            last_seen = float(row["last_seen_ts"])
+            if now < first_seen:
+                first_seen = now
+                last_seen = now
+                conn.execute(
+                    "UPDATE batches SET first_seen_ts = ?, last_seen_ts = ? WHERE id = ?",
+                    (first_seen, last_seen, batch_id),
+                )
+            settled = (now - last_seen) >= settle_seconds
+            max_waited = (now - first_seen) >= max_wait_seconds
+            if not (settled or max_waited):
+                continue
+
+            if scope == "enrolled-sessions" and not _batch_has_enrolled_session(
+                conn, batch_id, enrolled_set
+            ):
+                conn.execute(
+                    "UPDATE batches SET state = 'revoked', frozen_ts = ?, revoked_ts = ? "
+                    "WHERE id = ?",
+                    (now, now, batch_id),
+                )
+                _log(f"batch {batch_id} revoked before dispatch (no enrolled sessions remaining)")
+                continue
+
+            event_id = secrets.token_hex(16)
+            conn.execute(
+                "UPDATE batches SET state = 'ready', event_id = ?, frozen_ts = ?, "
+                "next_retry_at = ? WHERE id = ?",
+                (event_id, now, now, batch_id),
+            )
+            frozen += 1
+        conn.execute("COMMIT")
+        return frozen
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def _rings_in_window(conn: sqlite3.Connection, now: float) -> tuple[int, float | None]:
+    cutoff = now - HOUR_SECONDS
+    upper = now + 300.0
+    row = conn.execute(
+        "SELECT COUNT(*) AS cnt, MAX(ring_ts) AS last_ts "
+        "FROM ring_events WHERE ring_ts > ? AND ring_ts <= ?",
+        (cutoff, upper),
+    ).fetchone()
+    last_any = conn.execute(
+        "SELECT MAX(ring_ts) AS last_ts FROM ring_events WHERE ring_ts <= ?",
+        (upper,),
+    ).fetchone()
+    cnt = int(row["cnt"]) if row is not None else 0
+    last_ts = float(last_any["last_ts"]) if last_any and last_any["last_ts"] is not None else None
+    return cnt, last_ts
+
+
+def _invoke_hook(
+    hook_argv: list[str], event_id: str, timeout: float, hook_env: dict[str, str]
+) -> int:
+    payload = json.dumps(
+        {"event": "notedrop.wake", "v": 1, "event_id": event_id},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    try:
+        proc = subprocess.run(  # noqa: S603
+            hook_argv,
+            input=payload,
+            capture_output=True,
+            timeout=timeout,
+            env=hook_env,
+            shell=False,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        _log(f"hook timed out after {timeout:.1f}s for event_id={event_id}")
+        return 124
+    except OSError as exc:
+        _log(
+            f"hook execution failed ({exc.strerror or type(exc).__name__}) for event_id={event_id}"
+        )
+        return 127
+    if proc.returncode != 0:
+        _log(f"hook exited {proc.returncode} for event_id={event_id}")
+    return int(proc.returncode)
+
+
+def _compute_backoff(
+    *, attempts: int, retry_base: float, retry_max: float, no_jitter: bool
+) -> float:
+    raw = min(retry_max, retry_base * (2.0 ** max(0, attempts - 1)))
+    if no_jitter or raw <= 0.0:
+        return raw
+    return raw * _SYS_RNG.uniform(0.8, 1.2)
+
+
+def _dispatch_due_batches(
+    conn: sqlite3.Connection,
+    *,
+    hook_argv: list[str],
+    hook_timeout: float,
+    hook_env: dict[str, str],
+    scope: str,
+    enrolled_set: frozenset[str],
+    min_interval_seconds: float,
+    max_rings_per_hour: int,
+    max_attempts: int,
+    retry_base_seconds: float,
+    retry_max_seconds: float,
+    no_jitter: bool,
+    verbose: bool,
+) -> bool:
+    """Dispatch due frozen batches in FIFO order. Returns budget_paused status."""
+    budget_paused = False
+
+    while True:
+        now = time.time()
+        row = conn.execute(
+            "SELECT id, state, event_id, attempts FROM batches "
+            "WHERE state IN ('ready', 'retrying') "
+            "AND (next_retry_at IS NULL OR next_retry_at <= ?) "
+            "ORDER BY id ASC LIMIT 1",
+            (now,),
+        ).fetchone()
+        if row is None:
+            break
+
+        batch_id = int(row["id"])
+        event_id = str(row["event_id"])
+        attempts = int(row["attempts"])
+
+        if scope == "enrolled-sessions" and not _batch_has_enrolled_session(
+            conn, batch_id, enrolled_set
+        ):
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "UPDATE batches SET state = 'revoked', revoked_ts = ?, next_retry_at = NULL "
+                    "WHERE id = ?",
+                    (now, batch_id),
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            _log(
+                f"batch {batch_id} (event_id={event_id}) revoked before dispatch "
+                "(no enrolled sessions remaining)"
+            )
+            continue
+
+        rings_last_hour, last_ring_ts = _rings_in_window(conn, now)
+        if rings_last_hour >= max_rings_per_hour:
+            budget_paused = True
+            _log(
+                f"WARNING: hourly ring budget exhausted ({rings_last_hour}/{max_rings_per_hour}); "
+                "pausing dispatch without dropping pending batches"
+            )
+            break
+
+        if last_ring_ts is not None and 0.0 <= (now - last_ring_ts) < min_interval_seconds:
+            break
+
+        rc = _invoke_hook(hook_argv, event_id, hook_timeout, hook_env)
+        done_ts = time.time()
+
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                "INSERT INTO ring_events (ring_ts, batch_id, event_id, exit_code) "
+                "VALUES (?, ?, ?, ?)",
+                (done_ts, batch_id, event_id, rc),
+            )
+            conn.execute(
+                "DELETE FROM ring_events WHERE ring_ts < ?",
+                (done_ts - RING_RETENTION_SECONDS,),
+            )
+            if rc == 0:
+                conn.execute(
+                    "UPDATE batches SET state = 'delivered', delivered_ts = ?, "
+                    "last_attempt_ts = ?, last_error_code = 0, next_retry_at = NULL "
+                    "WHERE id = ?",
+                    (done_ts, done_ts, batch_id),
+                )
+                _set_meta(conn, {"last_ring_ts": repr(done_ts)})
+                conn.execute("COMMIT")
+                if verbose:
+                    _log(f"delivered batch {batch_id} (event_id={event_id})")
+                continue
+
+            new_attempts = attempts + 1
+            if new_attempts >= max_attempts:
+                conn.execute(
+                    "UPDATE batches SET state = 'parked', attempts = ?, parked_ts = ?, "
+                    "last_attempt_ts = ?, last_error_code = ?, next_retry_at = NULL "
+                    "WHERE id = ?",
+                    (new_attempts, done_ts, done_ts, rc, batch_id),
+                )
+                _set_meta(conn, {"last_ring_ts": repr(done_ts)})
+                conn.execute("COMMIT")
+                _log(
+                    f"ERROR: batch {batch_id} (event_id={event_id}) parked after "
+                    f"{new_attempts} failed attempts (last_exit={rc}); "
+                    "inspect hook target and run --replay-parked"
+                )
+            else:
+                delay = _compute_backoff(
+                    attempts=new_attempts,
+                    retry_base=retry_base_seconds,
+                    retry_max=retry_max_seconds,
+                    no_jitter=no_jitter,
+                )
+                next_retry_at = done_ts + delay
+                conn.execute(
+                    "UPDATE batches SET state = 'retrying', attempts = ?, "
+                    "next_retry_at = ?, last_attempt_ts = ?, last_error_code = ? "
+                    "WHERE id = ?",
+                    (new_attempts, next_retry_at, done_ts, rc, batch_id),
+                )
+                _set_meta(conn, {"last_ring_ts": repr(done_ts)})
+                conn.execute("COMMIT")
+                if verbose:
+                    _log(
+                        f"batch {batch_id} (event_id={event_id}) scheduled retry "
+                        f"{new_attempts}/{max_attempts} in {delay:.2f}s"
+                    )
+            # Stop dispatching further batches this cycle after a hook failure.
+            break
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+
+    return budget_paused
+
+
+def _collect_counts(conn: sqlite3.Connection, now: float) -> dict[str, object]:
+    seen_row = conn.execute("SELECT COUNT(*) AS cnt FROM seen_messages").fetchone()
+    seen_count = int(seen_row["cnt"]) if seen_row else 0
+    state_counts = {
+        "collecting": 0,
+        "ready": 0,
+        "retrying": 0,
+        "delivered": 0,
+        "parked": 0,
+        "revoked": 0,
+    }
+    for row in conn.execute("SELECT state, COUNT(*) AS cnt FROM batches GROUP BY state"):
+        state_counts[str(row["state"])] = int(row["cnt"])
+    rings_last_hour, last_ring_ts = _rings_in_window(conn, now)
+    return {
+        "seen_count": seen_count,
+        "pending_count": state_counts["collecting"] + state_counts["ready"],
+        "retrying_count": state_counts["retrying"],
+        "delivered_count": state_counts["delivered"],
+        "parked_count": state_counts["parked"],
+        "revoked_count": state_counts["revoked"],
+        "rings_last_hour": rings_last_hour,
+        "last_ring_ts": last_ring_ts,
+    }
+
+
+def _build_health_payload(
+    conn: sqlite3.Connection,
+    *,
+    now: float,
+    last_scan_ok: bool,
+    last_scan_ts: float | None,
+    budget_paused: bool,
+    warnings_count: int,
+) -> dict[str, object]:
+    counts = _collect_counts(conn, now)
+    parked_count = int(counts["parked_count"])
+    retrying_count = int(counts["retrying_count"])
+    ok = bool(last_scan_ok and parked_count == 0 and not budget_paused)
+    return {
+        "ok": ok,
+        "ts": _iso_utc(now),
+        "parked_count": parked_count,
+        "retrying_count": retrying_count,
+        "pending_count": int(counts["pending_count"]),
+        "rings_last_hour": int(counts["rings_last_hour"]),
+        "budget_paused": bool(budget_paused),
+        "last_scan_ok": bool(last_scan_ok),
+        "last_scan_ts": _iso_utc(last_scan_ts),
+        "last_ring_ts": _iso_utc(counts["last_ring_ts"]),  # type: ignore[arg-type]
+        "warnings_count": int(warnings_count),
+    }
+
+
+def _run_cycle(
+    conn: sqlite3.Connection,
+    *,
+    ledger_path: Path,
+    notedrop_bin: str,
+    home_path: Path,
+    alias_name: str,
+    scope: str,
+    sessions: tuple[str, ...],
+    include_broadcasts: bool,
+    kind_csv: str | None,
+    notedrop_timeout: float,
+    notedrop_env: dict[str, str],
+    hook_argv: list[str],
+    hook_timeout: float,
+    hook_env: dict[str, str],
+    settle_seconds: float,
+    max_wait_seconds: float,
+    min_interval_seconds: float,
+    max_rings_per_hour: int,
+    max_attempts: int,
+    retry_base_seconds: float,
+    retry_max_seconds: float,
+    no_jitter: bool,
+    health_file: Path | None,
+    verbose: bool,
+) -> dict[str, object]:
+    enrolled_set = frozenset(sessions)
+    discovered, scan_ok, warnings_count, _had_exit3 = _scan_mailbox(
+        notedrop_bin=notedrop_bin,
+        home_path=home_path,
+        alias_name=alias_name,
+        scope=scope,
+        sessions=sessions,
+        include_broadcasts=include_broadcasts,
+        kind_csv=kind_csv,
+        timeout=notedrop_timeout,
+        env=notedrop_env,
+    )
+    scan_ts = time.time()
+
+    if discovered is not None:
+        _ingest_new_keys(conn, discovered, scan_ts)
+
+    _freeze_collecting_batches(
+        conn,
+        now=time.time(),
+        settle_seconds=settle_seconds,
+        max_wait_seconds=max_wait_seconds,
+        scope=scope,
+        enrolled_set=enrolled_set,
+    )
+
+    budget_paused = _dispatch_due_batches(
+        conn,
+        hook_argv=hook_argv,
+        hook_timeout=hook_timeout,
+        hook_env=hook_env,
+        scope=scope,
+        enrolled_set=enrolled_set,
+        min_interval_seconds=min_interval_seconds,
+        max_rings_per_hour=max_rings_per_hour,
+        max_attempts=max_attempts,
+        retry_base_seconds=retry_base_seconds,
+        retry_max_seconds=retry_max_seconds,
+        no_jitter=no_jitter,
+        verbose=verbose,
+    )
+
+    end_ts = time.time()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        _set_meta(
+            conn,
+            {
+                "last_scan_ok": "1" if scan_ok else "0",
+                "last_scan_ts": repr(scan_ts),
+                "warnings_count": str(warnings_count),
+                "budget_paused": "1" if budget_paused else "0",
+            },
+        )
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+    health = _build_health_payload(
+        conn,
+        now=end_ts,
+        last_scan_ok=scan_ok,
+        last_scan_ts=scan_ts,
+        budget_paused=budget_paused,
+        warnings_count=warnings_count,
+    )
+    _harden_ledger_files(ledger_path)
+    if health_file is not None:
+        _atomic_write_json_0600(health_file, health)
+    return health
+
+
+def _do_enroll(
+    *,
+    ledger_path: Path,
+    home_path: Path,
+    home_sha: str,
+    alias_name: str,
+    scope: str,
+    sessions: tuple[str, ...],
+    include_broadcasts: bool,
+    kind_csv: str | None,
+    notedrop_bin: str,
+    notedrop_timeout: float,
+    allow_partial_enroll: bool,
+    health_file: Path | None,
+) -> int:
+    if not home_path.exists() or not home_path.is_dir():
+        raise RingError(f"--home must be an existing directory: {home_path}")
+
+    _ensure_private_dir(ledger_path.parent, "--ledger")
+    lock_fd = _acquire_ledger_lock(ledger_path)
+    try:
+        already_exists = ledger_path.exists()
+        if already_exists:
+            check_conn = _connect_ledger(ledger_path, create=False)
+            try:
+                try:
+                    existing_meta = _get_meta(check_conn)
+                except sqlite3.Error as exc:
+                    raise RingError(f"Existing ledger is uninitialized or corrupt: {exc}") from exc
+                if existing_meta.get("enrolled") == "1":
+                    _verify_enrolled(check_conn, home_sha, alias_name, scope)
+            finally:
+                check_conn.close()
+
+        notedrop_env = _clean_notedrop_env(ledger_path)
+        discovered, scan_ok, warnings_count, had_exit3 = _scan_mailbox(
+            notedrop_bin=notedrop_bin,
+            home_path=home_path,
+            alias_name=alias_name,
+            scope=scope,
+            sessions=sessions,
+            include_broadcasts=include_broadcasts,
+            kind_csv=kind_csv,
+            timeout=notedrop_timeout,
+            env=notedrop_env,
+        )
+        if not scan_ok or discovered is None:
+            raise RingError("Enrollment scan failed; refusing to initialize ledger")
+        if had_exit3 and not allow_partial_enroll:
+            raise RingError(
+                "Enrollment scan reported warnings (exit 3); fix mailbox warnings or pass "
+                "--allow-partial-enroll"
+            )
+
+        conn = _connect_ledger(ledger_path, create=True)
+        try:
+            now = time.time()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                _set_meta(
+                    conn,
+                    {
+                        "schema_version": SCHEMA_VERSION,
+                        "enrolled": "1",
+                        "enrolled_ts": _iso_utc(now) or "",
+                        "resolved_home_sha256": home_sha,
+                        "alias": alias_name,
+                        "scope": scope,
+                        "last_scan_ok": "1",
+                        "last_scan_ts": repr(now),
+                        "warnings_count": str(warnings_count),
+                        "budget_paused": "0",
+                    },
+                )
+                conn.executemany(
+                    "INSERT OR IGNORE INTO seen_messages "
+                    "(session, message_id, first_seen_ts, origin, batch_id) "
+                    "VALUES (?, ?, ?, 'preexisting', NULL)",
+                    [(sess, msg_id, now) for sess, msg_id in sorted(discovered)],
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+
+            _harden_ledger_files(ledger_path)
+            if health_file is not None:
+                health = _build_health_payload(
+                    conn,
+                    now=now,
+                    last_scan_ok=True,
+                    last_scan_ts=now,
+                    budget_paused=False,
+                    warnings_count=warnings_count,
+                )
+                _atomic_write_json_0600(health_file, health)
+
+            summary = {
+                "enrolled": True,
+                "home_sha256": home_sha,
+                "alias": alias_name,
+                "scope": scope,
+                "baselined_count": len(discovered),
+                "warnings_count": warnings_count,
+            }
+            print(json.dumps(summary, sort_keys=True))
+            return 0
+        finally:
+            conn.close()
+    finally:
+        os.close(lock_fd)
+
+
+def _do_status(
+    *,
+    ledger_path: Path,
+    home_sha: str,
+    alias_name: str,
+    scope: str,
+    max_rings_per_hour: int,
+) -> int:
+    if not ledger_path.exists():
+        print(
+            json.dumps(
+                {
+                    "enrolled": False,
+                    "home_sha256": None,
+                    "alias": None,
+                    "scope": None,
+                    "seen_count": 0,
+                    "pending_count": 0,
+                    "retrying_count": 0,
+                    "delivered_count": 0,
+                    "parked_count": 0,
+                    "revoked_count": 0,
+                    "rings_last_hour": 0,
+                    "budget_paused": False,
+                    "ok": False,
+                },
+                sort_keys=True,
+            )
+        )
+        return 0
+
+    conn = _connect_ledger_readonly(ledger_path)
+    try:
+        try:
+            meta = _get_meta(conn)
+            now = time.time()
+            counts = _collect_counts(conn, now)
+        except sqlite3.Error as exc:
+            raise RingError(f"Ledger is uninitialized or corrupt: {exc}") from exc
+        enrolled = meta.get("enrolled") == "1" and meta.get("schema_version") == SCHEMA_VERSION
+        stored_sha = meta.get("resolved_home_sha256")
+        stored_alias = meta.get("alias")
+        stored_scope = meta.get("scope")
+        config_mismatch = enrolled and (
+            stored_sha != home_sha or stored_alias != alias_name or stored_scope != scope
+        )
+        last_scan_ok = meta.get("last_scan_ok", "1") == "1"
+        rings_last_hour = int(counts["rings_last_hour"])
+        stored_paused = meta.get("budget_paused") == "1"
+        budget_paused = bool(
+            rings_last_hour >= max_rings_per_hour
+            and (stored_paused or int(counts["pending_count"]) + int(counts["retrying_count"]) > 0)
+        )
+        parked_count = int(counts["parked_count"])
+        ok = bool(
+            enrolled
+            and not config_mismatch
+            and last_scan_ok
+            and parked_count == 0
+            and not budget_paused
+        )
+        payload: dict[str, object] = {
+            "enrolled": enrolled,
+            "home_sha256": stored_sha,
+            "alias": stored_alias,
+            "scope": stored_scope,
+            "seen_count": int(counts["seen_count"]),
+            "pending_count": int(counts["pending_count"]),
+            "retrying_count": int(counts["retrying_count"]),
+            "delivered_count": int(counts["delivered_count"]),
+            "parked_count": parked_count,
+            "revoked_count": int(counts["revoked_count"]),
+            "rings_last_hour": rings_last_hour,
+            "budget_paused": budget_paused,
+            "ok": ok,
+        }
+        if config_mismatch:
+            payload["config_mismatch"] = True
+        print(json.dumps(payload, sort_keys=True))
+        return 2 if config_mismatch else 0
+    finally:
+        conn.close()
+
+
+def _do_replay_parked(
+    *,
+    ledger_path: Path,
+    home_sha: str,
+    alias_name: str,
+    scope: str,
+    health_file: Path | None,
+) -> int:
+    if not ledger_path.exists():
+        raise RingError(f"Ledger does not exist: {ledger_path}; run with --enroll first")
+    _ensure_private_dir(ledger_path.parent, "--ledger")
+    lock_fd = _acquire_ledger_lock(ledger_path)
+    try:
+        conn = _connect_ledger(ledger_path, create=False)
+        try:
+            meta = _verify_enrolled(conn, home_sha, alias_name, scope)
+            now = time.time()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = conn.execute(
+                    "SELECT id, event_id FROM batches WHERE state = 'parked' ORDER BY id ASC"
+                ).fetchall()
+                event_ids = [str(row["event_id"]) for row in rows]
+                conn.execute(
+                    "UPDATE batches SET state = 'retrying', attempts = 0, "
+                    "next_retry_at = ?, parked_ts = NULL WHERE state = 'parked'",
+                    (now,),
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+
+            _harden_ledger_files(ledger_path)
+            if health_file is not None:
+                last_scan_ok = meta.get("last_scan_ok", "1") == "1"
+                raw_scan_ts = meta.get("last_scan_ts")
+                last_scan_ts = float(raw_scan_ts) if raw_scan_ts is not None else None
+                warnings_count = int(meta.get("warnings_count", "0"))
+                budget_paused = meta.get("budget_paused") == "1"
+                health = _build_health_payload(
+                    conn,
+                    now=now,
+                    last_scan_ok=last_scan_ok,
+                    last_scan_ts=last_scan_ts,
+                    budget_paused=budget_paused,
+                    warnings_count=warnings_count,
+                )
+                _atomic_write_json_0600(health_file, health)
+
+            print(
+                json.dumps(
+                    {"replayed_count": len(event_ids), "event_ids": event_ids}, sort_keys=True
+                )
+            )
+            return 0
+        finally:
+            conn.close()
+    finally:
+        os.close(lock_fd)
+
+
+def _positive_float(value: str) -> float:
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        raise argparse.ArgumentTypeError("must be a finite number > 0")
+    return parsed
+
+
+def _non_negative_float(value: str) -> float:
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed < 0.0:
+        raise argparse.ArgumentTypeError("must be a finite number >= 0")
+    return parsed
+
+
+def _positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be an integer > 0")
+    return parsed
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="notedrop-ring",
+        usage="notedrop-ring [options] -- HOOK_CMD [HOOK_ARG ...]",
+        description=(
+            "Zero-networking doorbell relay for notedrop. Polls a pinned notedrop CLI, "
+            "coalesces new arrivals in a local 0600 SQLite WAL ledger, and invokes a "
+            "fixed-argv hook with opaque JSON on stdin."
+        ),
+        allow_abbrev=False,
+    )
+    p.add_argument("--home", required=True, metavar="PATH", help="notedrop data root (required)")
+    p.add_argument("--as", dest="alias", required=True, metavar="ALIAS", help="recipient alias")
+    p.add_argument(
+        "--ledger",
+        required=True,
+        metavar="PATH",
+        help="SQLite ledger file path (0600 file in 0700 dir outside --home)",
+    )
+    p.add_argument(
+        "--scope",
+        required=True,
+        choices=("shared-root", "enrolled-sessions"),
+        help="scan scope: all sessions in a dedicated root, or explicit --session allowlist",
+    )
+    p.add_argument(
+        "--session",
+        dest="sessions",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="enrolled session name (repeatable; required with --scope enrolled-sessions)",
+    )
+    p.add_argument(
+        "--include-broadcasts",
+        action="store_true",
+        help="include 'all' broadcast messages (default: direct messages only)",
+    )
+    p.add_argument(
+        "--kind",
+        metavar="KIND[,KIND...]",
+        help="comma-separated message kinds passed through to notedrop inbox",
+    )
+    p.add_argument(
+        "--notedrop-bin",
+        default="notedrop",
+        metavar="PATH",
+        help="pinned notedrop binary path or name (default: notedrop)",
+    )
+    p.add_argument(
+        "--notedrop-timeout",
+        type=_positive_float,
+        default=15.0,
+        metavar="SEC",
+        help="timeout for notedrop inbox subprocess calls (default: 15.0)",
+    )
+    p.add_argument(
+        "--hook-timeout",
+        type=_positive_float,
+        default=15.0,
+        metavar="SEC",
+        help="timeout for hook command invocations (default: 15.0)",
+    )
+
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--enroll",
+        action="store_true",
+        help="baseline currently existing matching messages as preexisting and exit",
+    )
+    mode.add_argument(
+        "--once",
+        action="store_true",
+        help="run one scan, coalesce, and dispatch/retry cycle and exit",
+    )
+    mode.add_argument(
+        "--status",
+        action="store_true",
+        help="print JSON ledger status summary and exit",
+    )
+    mode.add_argument(
+        "--replay-parked",
+        action="store_true",
+        help="re-queue parked batches preserving each batch's original event_id and exit",
+    )
+    p.add_argument(
+        "--allow-partial-enroll",
+        action="store_true",
+        help="with --enroll: accept exit 3 partial scan warnings during baselining",
+    )
+
+    p.add_argument(
+        "--interval",
+        type=_positive_float,
+        default=2.0,
+        metavar="SEC",
+        help="poll interval in seconds for continuous mode (default: 2.0)",
+    )
+    p.add_argument(
+        "--settle-seconds",
+        type=_non_negative_float,
+        default=2.0,
+        metavar="SEC",
+        help="quiet window before freezing a collecting batch (default: 2.0)",
+    )
+    p.add_argument(
+        "--max-wait-seconds",
+        type=_non_negative_float,
+        default=10.0,
+        metavar="SEC",
+        help="maximum wait before freezing a collecting batch (default: 10.0)",
+    )
+    p.add_argument(
+        "--min-interval-seconds",
+        type=_non_negative_float,
+        default=2.0,
+        metavar="SEC",
+        help="minimum cooldown seconds between rings (default: 2.0)",
+    )
+    p.add_argument(
+        "--max-rings-per-hour",
+        type=_positive_int,
+        default=30,
+        metavar="N",
+        help="persistent sliding-hour ring cap (default: 30)",
+    )
+    p.add_argument(
+        "--max-attempts",
+        type=_positive_int,
+        default=6,
+        metavar="N",
+        help="failed hook attempts before parking a batch (default: 6)",
+    )
+    p.add_argument(
+        "--retry-base-seconds",
+        type=_non_negative_float,
+        default=5.0,
+        metavar="SEC",
+        help="base exponential backoff delay in seconds (default: 5.0)",
+    )
+    p.add_argument(
+        "--retry-max-seconds",
+        type=_non_negative_float,
+        default=300.0,
+        metavar="SEC",
+        help="maximum exponential backoff delay in seconds (default: 300.0)",
+    )
+    p.add_argument(
+        "--no-jitter",
+        action="store_true",
+        help="disable 0.8..1.2 retry backoff jitter",
+    )
+    p.add_argument(
+        "--health-file",
+        metavar="PATH",
+        help="atomically write mode-0600 JSON health status after each cycle",
+    )
+    p.add_argument("--verbose", action="store_true", help="log non-content cycle milestones")
+    return p
+
+
+def _validate_and_resolve(
+    args: argparse.Namespace, hook_argv: list[str]
+) -> tuple[Path, Path, Path | None, tuple[str, ...], str | None, str | None]:
+    if not args.home or not args.home.strip():
+        raise RingError("--home must not be empty")
+    if not args.ledger or not args.ledger.strip():
+        raise RingError("--ledger must not be empty")
+    if not ALIAS_RE.fullmatch(args.alias):
+        raise RingError(f"Invalid --as alias: {args.alias!r}")
+
+    if args.allow_partial_enroll and not args.enroll:
+        raise RingError("--allow-partial-enroll requires --enroll")
+
+    if args.max_wait_seconds < args.settle_seconds:
+        raise RingError("--max-wait-seconds must be >= --settle-seconds")
+    if args.retry_max_seconds < args.retry_base_seconds:
+        raise RingError("--retry-max-seconds must be >= --retry-base-seconds")
+
+    sessions_dedup: list[str] = []
+    if args.scope == "shared-root":
+        if args.sessions:
+            raise RingError("--session cannot be used with --scope shared-root")
+    else:
+        if not args.sessions:
+            raise RingError("--scope enrolled-sessions requires at least one --session NAME")
+        seen_sess: set[str] = set()
+        for sess in args.sessions:
+            if not SESSION_RE.fullmatch(sess):
+                raise RingError(f"Invalid --session name: {sess!r}")
+            if sess not in seen_sess:
+                seen_sess.add(sess)
+                sessions_dedup.append(sess)
+
+    kind_csv: str | None = None
+    if args.kind is not None:
+        parts = [part.strip() for part in args.kind.split(",") if part.strip()]
+        if not parts:
+            raise RingError("--kind must name at least one valid message kind")
+        for part in parts:
+            if part not in VALID_KINDS:
+                raise RingError(
+                    f"Invalid kind {part!r}; expected one of {', '.join(sorted(VALID_KINDS))}"
+                )
+        kind_csv = ",".join(parts)
+
+    raw_ledger = Path(args.ledger).expanduser()
+    _ensure_not_symlink_or_dir(raw_ledger, "--ledger")
+    home_path = canonical_path(args.home)
+    ledger_path = canonical_path(raw_ledger)
+    _ensure_not_symlink_or_dir(ledger_path, "--ledger")
+
+    # Refuse any overlap between --home and --ledger or --ledger's parent directory.
+    if paths_overlap(ledger_path, home_path) or paths_overlap(ledger_path.parent, home_path):
+        raise RingError(
+            "--ledger and its parent directory must be completely outside and disjoint from --home"
+        )
+
+    health_path: Path | None = None
+    if args.health_file is not None:
+        if not args.health_file.strip():
+            raise RingError("--health-file must not be empty")
+        raw_health = Path(args.health_file).expanduser()
+        _ensure_not_symlink_or_dir(raw_health, "--health-file")
+        health_path = canonical_path(raw_health)
+        _ensure_not_symlink_or_dir(health_path, "--health-file")
+        if paths_overlap(health_path, home_path) or paths_overlap(health_path.parent, home_path):
+            raise RingError(
+                "--health-file and its parent directory must be completely outside and disjoint "
+                "from --home"
+            )
+        reserved_names = {
+            ledger_path.name,
+            f"{ledger_path.name}-wal",
+            f"{ledger_path.name}-shm",
+            f"{ledger_path.name}-journal",
+            f"{ledger_path.name}.lock",
+        }
+        if health_path.parent == ledger_path.parent and health_path.name in reserved_names:
+            raise RingError("--health-file must not collide with --ledger or its sidecar files")
+        if paths_overlap(health_path, ledger_path):
+            raise RingError("--health-file must not overlap --ledger")
+
+    needs_notedrop = args.enroll or args.once or not (args.status or args.replay_parked)
+    resolved_notedrop: str | None = None
+    if needs_notedrop:
+        resolved_notedrop = shutil.which(args.notedrop_bin)
+        if resolved_notedrop is None:
+            raise RingError(f"Could not find executable --notedrop-bin: {args.notedrop_bin!r}")
+
+    needs_hook = args.once or not (args.enroll or args.status or args.replay_parked)
+    if needs_hook:
+        if not hook_argv:
+            raise RingError("Missing hook command after '--' (e.g. -- /path/to/ring-webhook)")
+        if shutil.which(hook_argv[0]) is None:
+            raise RingError(f"Could not find executable hook command: {hook_argv[0]!r}")
+
+    return (
+        home_path,
+        ledger_path,
+        health_path,
+        tuple(sessions_dedup),
+        kind_csv,
+        resolved_notedrop,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    if os.name != "posix":
+        _log("notedrop-ring requires macOS or Linux POSIX file operations")
+        return 2
+
+    raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
+    if "--" in raw_argv:
+        sep = raw_argv.index("--")
+        opt_argv = raw_argv[:sep]
+        hook_argv = raw_argv[sep + 1 :]
+    else:
+        opt_argv = raw_argv
+        hook_argv = []
+
+    p = _build_parser()
+    try:
+        args = p.parse_args(opt_argv)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 2
+
+    try:
+        (
+            home_path,
+            ledger_path,
+            health_path,
+            sessions,
+            kind_csv,
+            resolved_notedrop,
+        ) = _validate_and_resolve(args, hook_argv)
+        home_sha = _home_sha256(home_path)
+
+        if args.status:
+            return _do_status(
+                ledger_path=ledger_path,
+                home_sha=home_sha,
+                alias_name=args.alias,
+                scope=args.scope,
+                max_rings_per_hour=args.max_rings_per_hour,
+            )
+
+        if args.enroll:
+            assert resolved_notedrop is not None  # noqa: S101
+            return _do_enroll(
+                ledger_path=ledger_path,
+                home_path=home_path,
+                home_sha=home_sha,
+                alias_name=args.alias,
+                scope=args.scope,
+                sessions=sessions,
+                include_broadcasts=args.include_broadcasts,
+                kind_csv=kind_csv,
+                notedrop_bin=resolved_notedrop,
+                notedrop_timeout=args.notedrop_timeout,
+                allow_partial_enroll=args.allow_partial_enroll,
+                health_file=health_path,
+            )
+
+        if args.replay_parked:
+            return _do_replay_parked(
+                ledger_path=ledger_path,
+                home_sha=home_sha,
+                alias_name=args.alias,
+                scope=args.scope,
+                health_file=health_path,
+            )
+
+        if not ledger_path.exists():
+            raise RingError(
+                f"Ledger does not exist: {ledger_path}; run with --enroll first to baseline mailbox"
+            )
+
+        _ensure_private_dir(ledger_path.parent, "--ledger")
+        lock_fd = _acquire_ledger_lock(ledger_path)
+        try:
+            conn = _connect_ledger(ledger_path, create=False)
+            try:
+                _verify_enrolled(conn, home_sha, args.alias, args.scope)
+                notedrop_env = _clean_notedrop_env(ledger_path)
+                hook_env = _clean_hook_env()
+                assert resolved_notedrop is not None  # noqa: S101
+
+                if args.once:
+                    health = _run_cycle(
+                        conn,
+                        ledger_path=ledger_path,
+                        notedrop_bin=resolved_notedrop,
+                        home_path=home_path,
+                        alias_name=args.alias,
+                        scope=args.scope,
+                        sessions=sessions,
+                        include_broadcasts=args.include_broadcasts,
+                        kind_csv=kind_csv,
+                        notedrop_timeout=args.notedrop_timeout,
+                        notedrop_env=notedrop_env,
+                        hook_argv=hook_argv,
+                        hook_timeout=args.hook_timeout,
+                        hook_env=hook_env,
+                        settle_seconds=args.settle_seconds,
+                        max_wait_seconds=args.max_wait_seconds,
+                        min_interval_seconds=args.min_interval_seconds,
+                        max_rings_per_hour=args.max_rings_per_hour,
+                        max_attempts=args.max_attempts,
+                        retry_base_seconds=args.retry_base_seconds,
+                        retry_max_seconds=args.retry_max_seconds,
+                        no_jitter=args.no_jitter,
+                        health_file=health_path,
+                        verbose=args.verbose,
+                    )
+                    return 0 if health["ok"] else 1
+
+                stop_event = threading.Event()
+                previous_handlers: dict[int, object] = {}
+
+                def _handle_signal(_signum: int, _frame: object) -> None:
+                    stop_event.set()
+
+                if threading.current_thread() is threading.main_thread():
+                    for sig in (signal.SIGINT, signal.SIGTERM):
+                        previous_handlers[sig] = signal.signal(sig, _handle_signal)
+
+                try:
+                    while not stop_event.is_set():
+                        _run_cycle(
+                            conn,
+                            ledger_path=ledger_path,
+                            notedrop_bin=resolved_notedrop,
+                            home_path=home_path,
+                            alias_name=args.alias,
+                            scope=args.scope,
+                            sessions=sessions,
+                            include_broadcasts=args.include_broadcasts,
+                            kind_csv=kind_csv,
+                            notedrop_timeout=args.notedrop_timeout,
+                            notedrop_env=notedrop_env,
+                            hook_argv=hook_argv,
+                            hook_timeout=args.hook_timeout,
+                            hook_env=hook_env,
+                            settle_seconds=args.settle_seconds,
+                            max_wait_seconds=args.max_wait_seconds,
+                            min_interval_seconds=args.min_interval_seconds,
+                            max_rings_per_hour=args.max_rings_per_hour,
+                            max_attempts=args.max_attempts,
+                            retry_base_seconds=args.retry_base_seconds,
+                            retry_max_seconds=args.retry_max_seconds,
+                            no_jitter=args.no_jitter,
+                            health_file=health_path,
+                            verbose=args.verbose,
+                        )
+                        stop_event.wait(args.interval)
+                finally:
+                    if threading.current_thread() is threading.main_thread():
+                        for sig, prev in previous_handlers.items():
+                            signal.signal(sig, prev)  # type: ignore[arg-type]
+                return 0
+            finally:
+                conn.close()
+        finally:
+            os.close(lock_fd)
+    except RingError as exc:
+        _log(f"error: {exc}")
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
