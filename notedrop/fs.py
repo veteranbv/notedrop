@@ -412,6 +412,37 @@ def write_output_file(path: Path, data: bytes, *, force: bool = False) -> None:
         os.close(parent_fd)
 
 
+_WRITE_DENIED_ERRNOS = frozenset(
+    code for name in ("EACCES", "EPERM") if (code := getattr(errno, name, None)) is not None
+)
+_UNSUPPORTED_PUBLISH_ERRNOS = frozenset(
+    code
+    for name in ("ENOTSUP", "EOPNOTSUPP", "EXDEV", "EINVAL", "ENOSYS")
+    if (code := getattr(errno, name, None)) is not None
+)
+
+
+def _fd_path(fd: int) -> Path | None:
+    """Return a best-effort path for an open directory descriptor, for diagnostics only."""
+    getpath = getattr(fcntl, "F_GETPATH", None)
+    if getpath is not None:
+        with contextlib.suppress(OSError, ValueError):
+            raw = fcntl.fcntl(fd, getpath, b"\x00" * 1024).split(b"\x00", 1)[0]
+            if raw:
+                return Path(os.fsdecode(raw))
+    with contextlib.suppress(OSError):
+        resolved = os.readlink(f"/proc/self/fd/{fd}")
+        if resolved.startswith("/"):
+            return Path(resolved)
+    return None
+
+
+def _publish_target(fd: int, name: str) -> str:
+    """Return full target path when resolvable from fd, else leaf name."""
+    dir_path = _fd_path(fd)
+    return str(dir_path / name) if dir_path is not None else name
+
+
 def publish(fd: int, name: str, content: bytes) -> None:
     """Flush a private file, then atomically add its final name without replacing."""
     component(name)
@@ -443,20 +474,38 @@ def publish(fd: int, name: str, content: bytes) -> None:
             primary_error = exc
             raise
         cleanup_temp = False  # O_EXCL collision belongs to another publisher.
-        err = Error(f"Could not safely publish {name!r}; temporary file creation failed: {exc}")
+        target = _publish_target(fd, name)
+        err = Error(f"Could not safely publish {target!r}; temporary file creation failed: {exc}")
         primary_error = err
         raise err from exc
     except OSError as exc:
+        target = _publish_target(fd, name)
         if published:
             err = Error(
-                f"Published {name!r}, but durability confirmation failed; "
+                f"Published {target!r}, but durability confirmation failed; "
                 f"inspect it before retrying: {exc}"
             )
-        else:
+        elif exc.errno in _WRITE_DENIED_ERRNOS:
+            if link_attempted and exc.errno == errno.EPERM:
+                err = Error(
+                    f"Could not safely publish {target!r}; write permission denied or hard "
+                    "links are not permitted on this filesystem (check filesystem permissions "
+                    f"or sandbox writable roots): {exc}"
+                )
+            else:
+                err = Error(
+                    f"Could not safely publish {target!r}; write permission denied "
+                    f"(check filesystem permissions or sandbox writable roots): {exc}"
+                )
+        elif exc.errno in _UNSUPPORTED_PUBLISH_ERRNOS:
             err = Error(
-                f"Could not safely publish {name!r}; this filesystem must "
+                f"Could not safely publish {target!r}; this filesystem must "
                 f"support hard links and fsync: {exc}"
             )
+        elif exc.errno == errno.EROFS:
+            err = Error(f"Could not safely publish {target!r}; filesystem is read-only: {exc}")
+        else:
+            err = Error(f"Could not safely publish {target!r}: {exc}")
         primary_error = err
         raise err from exc
     except BaseException as exc:
@@ -473,8 +522,9 @@ def publish(fd: int, name: str, content: bytes) -> None:
                 pass
             except OSError as exc:
                 if primary_error is None:
+                    target = _publish_target(fd, name)
                     raise Error(
-                        f"Temporary file cleanup failed for {name!r}; "
+                        f"Temporary file cleanup failed for {target!r}; "
                         f"published={published}, link_attempted={link_attempted}. "
                         f"Inspect before retrying: {exc}"
                     ) from exc

@@ -23,7 +23,7 @@ synced data folder at `~/.local/state/notedrop` (override with
 | `whoami [--json]` | Show resolved settings and their sources |
 | `join SESSION [--role TEXT] [--focus TEXT] [--listen] [--peers A,B] [--json]` | Print self-contained starter prompt(s) for `--as ALIAS` or `--peers A,B` (use `--as` or `--peers`, not both) |
 | `send TO ['body'] [--stdin] [--body-file PATH] [--thread ID] [--kind K] [--subject S] [--ref R] [--attach PATH] [--meta K=V] [--key K] [--json]` | Publish a message to one alias, comma-separated aliases, or `all` (repeatable `--ref`, `--attach`, and `--meta`; `--key` makes retries idempotent) |
-| `inbox [--all] [--direct-only] [--kind K] [--from A] [--thread ID] [--meta K=V] [--since T] [--tail N] [--summary] [--json]` | Read addressed messages without acknowledging (repeatable `--meta` uses AND semantics) |
+| `inbox [--all] [--all-sessions] [--include-broadcasts] [--direct-only] [--kind K] [--from A] [--thread ID] [--meta K=V] [--since T] [--tail N] [--summary] [--json]` | Read addressed messages without acknowledging (repeatable `--meta` uses AND semantics; `--all-sessions` scans all sessions, direct messages only unless `--include-broadcasts` is passed) |
 | `wait [--timeout SEC] [--interval SEC] [--settle SEC] [--direct-only] [--kind K] [--from A] [--expect P] [--thread ID] [--meta K=V] [--summary] [--json]` | Block in the OS until a matching unread message arrives, or until every peer in `--expect` (comma-separated or repeatable; cannot combine with `--from`) delivers one (0 LLM tokens while idle) |
 | `tail [-f] [-n N] [--interval SEC] [--kind K] [--from A] [--thread ID] [--meta K=V] [--summary] [--json]` | Stream session messages across all participants without acknowledging |
 | `show ID [--json]` | Read one message from any participant without acknowledging |
@@ -52,6 +52,19 @@ require `--all`. `ack --all` acknowledges every unread match at the moment it
 runs, including messages that arrived after your last `inbox` or `wait`, and
 prints the IDs it acknowledged. To acknowledge only what you read, pass those
 IDs. An empty inbox exits `0` with no text, or `[]` with `--json`.
+
+`inbox --all-sessions` scans every valid session under `--home` (or
+`NOTEDROP_HOME`) in one read-only pass without acknowledging messages or
+touching `.claims/`. It requires `--as`, ignores `NOTEDROP_SESSION`, and
+rejects an explicit `--session` with exit `2`. By default it returns direct
+messages only so `all` broadcasts from unrelated sessions do not surface
+unexpectedly; pass `--include-broadcasts` to include broadcasts from other
+peers (`--include-broadcasts` requires `--all-sessions` and cannot combine
+with `--direct-only`). Matches are ordered across sessions by
+`(ts, id, session)`, with `--tail N` applied after merging. Text output shows
+each message's session name, and `--summary --json` includes `"session"`.
+Unreadable sessions, messages, or receipts print diagnostics to stderr while
+returning valid matches from all remaining sessions with exit `3`.
 
 If your locale does not use UTF-8, text output escapes the characters that the
 locale cannot show, for example `\u2192` for an arrow. JSON output is plain ASCII

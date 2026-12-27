@@ -7,7 +7,7 @@
 \* Fixes verified here:
 \* 1. Store.metadata() / Store.sessions() (notedrop/store.py:657-697): verify `messages/` directory
 \*    exists via `directory(..., "messages")` (O_DIRECTORY|O_NOFOLLOW) before accepting a
-\*    session as valid (matching docs/protocol.md:27-29).
+\*    session as valid (matching docs/protocol.md:27-30).
 \* 2. Store.send_with_warnings() (notedrop/store.py:895-1001): BEFORE publishing any attachment,
 \*    (a) verify `messages/` exists, (b) pre-check existing artifacts for digest conflicts,
 \*    and (c) if --key is set, check via non-following stat/read whether `<keyed_id>.json`
@@ -19,7 +19,7 @@
 \*
 \* Scope: one machine, where send publishes each artifact before its message. In a synced copy
 \* the message can arrive first. fetch then fails, and doctor names the missing artifact and
-\* that message (Store._artifact_issues(), notedrop/store.py:1862-1879). tests/test_diagnostics.py
+\* that message (Store._artifact_issues(), notedrop/store.py:1944-1961). tests/test_diagnostics.py
 \* covers that.
 
 EXTENDS Naturals, FiniteSets

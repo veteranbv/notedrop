@@ -378,6 +378,17 @@ class StructuralAndSecurityInvariantTest(unittest.TestCase):
                     f"Non-ack command {name!r} mutated NOTEDROP_STATE_HOME",
                 )
 
+        # Confirm `inbox --all-sessions` leaves receipts and .claims untouched.
+        code, _out, err = self._run_cli(
+            ["--home", home_arg, "--as", "bob", "inbox", "--all-sessions", "--json"]
+        )
+        self.assertEqual(code, 0, f"inbox --all-sessions failed: {err}")
+        self.assertEqual(
+            _tree_snapshot(self.state_home),
+            expected_state,
+            "inbox --all-sessions mutated NOTEDROP_STATE_HOME",
+        )
+
         # Confirm `ack` itself DOES create the receipt under NOTEDROP_STATE_HOME.
         code, _out, err = self._run_cli(
             ["--home", home_arg, "--session", session, "--as", "bob", "ack", msg_id]
