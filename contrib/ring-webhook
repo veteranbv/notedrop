@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""Hardened reference webhook delivery hook for notedrop-ring.
+
+Reads an opaque JSON payload from stdin (1..65536 bytes) and sends an HTTPS POST
+using Python 3.11+ stdlib only (no secrets in process argv, no redirect following,
+strict 0600 file checks on WEBHOOK_URL_FILE and WEBHOOK_SECRET_FILE, TLS >= 1.2).
+
+Environment variables:
+  WEBHOOK_URL_FILE          Path to mode-0600 regular file containing target URL (preferred)
+  WEBHOOK_URL               Target URL (fallback if WEBHOOK_URL_FILE is unset)
+  WEBHOOK_SECRET_FILE       Path to mode-0600 regular file containing signing secret (preferred)
+  WEBHOOK_SECRET            Signing secret (fallback if WEBHOOK_SECRET_FILE is unset)
+  WEBHOOK_SIGNING_MODE      stripe-hmac-sha256 (default), github-hmac-sha256,
+                            standard-webhooks, bearer, none
+  WEBHOOK_SIGNATURE_HEADER  Header name for stripe-hmac-sha256 (default: X-Notedrop-Signature)
+  WEBHOOK_CA_CERT           Optional path to custom CA bundle PEM file
+  WEBHOOK_TIMEOUT           HTTP request timeout in seconds (default: 10.0)
+  WEBHOOK_ALLOW_LOOPBACK_HTTP  Set to "1" to allow http://127.0.0.1, http://[::1],
+                               or http://localhost for local testing only
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import math
+import os
+import re
+import secrets
+import ssl
+import stat
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+if sys.version_info < (3, 11):
+    print("ring-webhook requires Python 3.11+", file=sys.stderr)
+    raise SystemExit(2)
+
+MAX_PAYLOAD_BYTES = 64 * 1024
+MAX_SECRET_FILE_BYTES = 8 * 1024
+HEADER_NAME_RE = re.compile(r"[A-Za-z0-9-]{1,128}\Z")
+EVENT_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+FORBIDDEN_SIGNATURE_HEADERS = frozenset(
+    {"host", "content-length", "content-type", "transfer-encoding", "connection"}
+)
+VALID_SIGNING_MODES = frozenset(
+    {"stripe-hmac-sha256", "github-hmac-sha256", "standard-webhooks", "bearer", "none"}
+)
+
+
+class WebhookConfigError(Exception):
+    """Configuration or input validation error (exit 2)."""
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse all HTTP 3xx redirects rather than forwarding headers or payloads."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _err(message: str) -> None:
+    print(f"ring-webhook: {message}", file=sys.stderr, flush=True)
+
+
+def _read_private_file(path_str: str, label: str, *, strip_all_whitespace: bool) -> str:
+    if not path_str or not path_str.strip():
+        raise WebhookConfigError(f"{label} path must not be empty")
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path_str, flags)
+    except OSError as exc:
+        raise WebhookConfigError(
+            f"cannot open {label} ({exc.strerror or type(exc).__name__})"
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise WebhookConfigError(f"{label} must be a regular file")
+        if st.st_uid != os.geteuid():
+            raise WebhookConfigError(f"{label} must be owned by the current user")
+        if (st.st_mode & 0o077) != 0:
+            raise WebhookConfigError(
+                f"{label} must not be group- or world-accessible (expected mode 0600 or 0400)"
+            )
+        if st.st_size > MAX_SECRET_FILE_BYTES:
+            raise WebhookConfigError(f"{label} exceeds maximum size of {MAX_SECRET_FILE_BYTES}B")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_SECRET_FILE_BYTES:
+                raise WebhookConfigError(
+                    f"{label} exceeds maximum size of {MAX_SECRET_FILE_BYTES}B"
+                )
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+
+    try:
+        text = b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise WebhookConfigError(f"{label} is not valid UTF-8") from exc
+
+    value = text.strip() if strip_all_whitespace else text.rstrip("\r\n")
+    if not value:
+        raise WebhookConfigError(f"{label} must not be empty")
+    return value
+
+
+def _load_target_url() -> tuple[str, bool]:
+    """Load and validate target URL. Returns (url, is_loopback_http)."""
+    url_file = os.environ.get("WEBHOOK_URL_FILE")
+    if url_file is not None:
+        url = _read_private_file(url_file, "WEBHOOK_URL_FILE", strip_all_whitespace=True)
+    else:
+        raw = os.environ.get("WEBHOOK_URL", "").strip()
+        if not raw:
+            raise WebhookConfigError("set WEBHOOK_URL_FILE (preferred) or WEBHOOK_URL")
+        url = raw
+
+    if any(ord(ch) < 33 or ord(ch) == 127 for ch in url):
+        raise WebhookConfigError("target URL contains whitespace or control characters")
+
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise WebhookConfigError("target URL must include a hostname")
+
+    if scheme == "https":
+        return url, False
+    if scheme == "http":
+        if os.environ.get("WEBHOOK_ALLOW_LOOPBACK_HTTP") == "1" and host in LOOPBACK_HOSTS:
+            return url, True
+        raise WebhookConfigError(
+            "target URL must use https:// (http:// is allowed only for loopback with "
+            "WEBHOOK_ALLOW_LOOPBACK_HTTP=1)"
+        )
+    raise WebhookConfigError("target URL must use https://")
+
+
+def _load_secret() -> str:
+    secret_file = os.environ.get("WEBHOOK_SECRET_FILE")
+    if secret_file is not None:
+        return _read_private_file(secret_file, "WEBHOOK_SECRET_FILE", strip_all_whitespace=False)
+    raw = os.environ.get("WEBHOOK_SECRET")
+    if raw is None or not raw:
+        raise WebhookConfigError("set WEBHOOK_SECRET_FILE (preferred) or WEBHOOK_SECRET")
+    return raw
+
+
+def _read_payload() -> tuple[bytes, dict[str, object]]:
+    raw = sys.stdin.buffer.read(MAX_PAYLOAD_BYTES + 1)
+    if not raw:
+        raise WebhookConfigError("stdin payload is empty")
+    if len(raw) > MAX_PAYLOAD_BYTES:
+        raise WebhookConfigError(f"stdin payload exceeds {MAX_PAYLOAD_BYTES} bytes")
+    try:
+        decoded = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise WebhookConfigError("stdin payload must be valid UTF-8 JSON") from exc
+    if not isinstance(decoded, dict):
+        raise WebhookConfigError("stdin payload must be a JSON object")
+    return raw, decoded
+
+
+def _parse_timeout() -> float:
+    raw = os.environ.get("WEBHOOK_TIMEOUT", "10.0").strip()
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise WebhookConfigError("WEBHOOK_TIMEOUT must be a positive number") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise WebhookConfigError("WEBHOOK_TIMEOUT must be a finite number > 0")
+    return val
+
+
+def _signing_headers(mode: str, raw_body: bytes, payload_obj: dict[str, object]) -> dict[str, str]:
+    if mode not in VALID_SIGNING_MODES:
+        raise WebhookConfigError(
+            f"unsupported WEBHOOK_SIGNING_MODE {mode!r}; expected one of "
+            f"{', '.join(sorted(VALID_SIGNING_MODES))}"
+        )
+    if mode == "none":
+        return {}
+
+    secret = _load_secret()
+    if mode == "bearer":
+        if "\r" in secret or "\n" in secret:
+            raise WebhookConfigError("bearer secret must not contain line breaks")
+        return {"Authorization": f"Bearer {secret}"}
+
+    if mode == "stripe-hmac-sha256":
+        header_name = os.environ.get("WEBHOOK_SIGNATURE_HEADER", "X-Notedrop-Signature").strip()
+        if (
+            not HEADER_NAME_RE.fullmatch(header_name)
+            or header_name.lower() in FORBIDDEN_SIGNATURE_HEADERS
+        ):
+            raise WebhookConfigError("invalid WEBHOOK_SIGNATURE_HEADER")
+        ts = str(int(time.time()))
+        signed = ts.encode("ascii") + b"." + raw_body
+        digest = hmac.new(secret.encode("utf-8"), signed, hashlib.sha256).hexdigest()
+        return {header_name: f"t={ts},v1={digest}"}
+
+    if mode == "github-hmac-sha256":
+        digest = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+        return {"X-Hub-Signature-256": f"sha256={digest}"}
+
+    # standard-webhooks
+    raw_event_id = payload_obj.get("event_id")
+    if isinstance(raw_event_id, str) and EVENT_ID_RE.fullmatch(raw_event_id):
+        msg_id = f"msg_{raw_event_id}"
+    else:
+        msg_id = f"msg_{secrets.token_hex(16)}"
+    ts = str(int(time.time()))
+    if secret.startswith("whsec_"):
+        try:
+            key_bytes = base64.b64decode(secret[len("whsec_") :], validate=True)
+        except ValueError as exc:
+            raise WebhookConfigError("invalid base64 in whsec_ secret") from exc
+    else:
+        key_bytes = secret.encode("utf-8")
+    signed = f"{msg_id}.{ts}.".encode() + raw_body
+    sig_b64 = base64.b64encode(hmac.new(key_bytes, signed, hashlib.sha256).digest()).decode("ascii")
+    return {
+        "webhook-id": msg_id,
+        "webhook-timestamp": ts,
+        "webhook-signature": f"v1,{sig_b64}",
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    if os.name != "posix":
+        _err("ring-webhook requires macOS or Linux POSIX file operations")
+        return 2
+
+    args = sys.argv[1:] if argv is None else list(argv)
+    if args:
+        if args == ["-h"] or args == ["--help"]:
+            print((__doc__ or "").strip())
+            return 0
+        _err(
+            "config error: ring-webhook accepts no CLI arguments; configure via WEBHOOK_* "
+            "environment variables and pass JSON on stdin"
+        )
+        return 2
+
+    try:
+        raw_body, payload_obj = _read_payload()
+        url, is_loopback_http = _load_target_url()
+        timeout = _parse_timeout()
+        mode = os.environ.get("WEBHOOK_SIGNING_MODE", "stripe-hmac-sha256").strip()
+        headers = {
+            "Content-Type": "application/json; charset=utf-8",
+            "User-Agent": "notedrop-ring-webhook/1",
+        }
+        headers.update(_signing_headers(mode, raw_body, payload_obj))
+
+        ca_cert = os.environ.get("WEBHOOK_CA_CERT", "").strip()
+        if ca_cert:
+            try:
+                ssl_ctx = ssl.create_default_context(cafile=ca_cert)
+            except (OSError, ssl.SSLError) as exc:
+                raise WebhookConfigError(f"invalid WEBHOOK_CA_CERT ({type(exc).__name__})") from exc
+        else:
+            ssl_ctx = ssl.create_default_context()
+        ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    except WebhookConfigError as exc:
+        _err(f"config error: {exc}")
+        return 2
+
+    handlers: list[urllib.request.BaseHandler] = [
+        _NoRedirectHandler(),
+        urllib.request.HTTPSHandler(context=ssl_ctx),
+    ]
+    if is_loopback_http:
+        handlers.append(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
+
+    req = urllib.request.Request(url, data=raw_body, headers=headers, method="POST")  # noqa: S310
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            status = int(resp.status)
+            resp.read(4096)
+    except urllib.error.HTTPError as exc:
+        code = int(exc.code)
+        exc.close()
+        if 300 <= code < 400:
+            _err(f"request failed with HTTP {code} (redirects disabled)")
+        else:
+            _err(f"request failed with HTTP {code}")
+        return 1
+    except urllib.error.URLError as exc:
+        reason = exc.reason
+        if isinstance(reason, TimeoutError):
+            _err("request timed out")
+        elif isinstance(reason, ssl.SSLError):
+            _err(f"TLS error ({type(reason).__name__})")
+        elif isinstance(reason, OSError):
+            _err(f"connection failed (errno {reason.errno})")
+        else:
+            _err(f"connection failed ({type(reason).__name__})")
+        return 1
+    except TimeoutError:
+        _err("request timed out")
+        return 1
+
+    if 200 <= status < 300:
+        return 0
+    _err(f"unexpected HTTP {status}")
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -75,6 +75,7 @@ on old code. That bug became the fix in
 | Send a long note or file without heredocs or two-step `attach` | Use `send --body-file PATH` and repeatable `send --attach PATH` |
 | Watch agents collaborate live | Run `notedrop --session SESSION tail -f` |
 | Run agents across two machines | Put `NOTEDROP_HOME` in a synced folder; see [sync setup](docs/sync.md) |
+| Connect sandboxed, SSH, or webhook-woken agents | Start with a zero-token cron pre-check or `contrib/notedrop-ring`; see [remote agents and push doorbells](docs/remote-agents.md) |
 | Teach an agent notedrop once | Run `notedrop skill` and save its output as `notedrop/SKILL.md` in your host's skills folder; it prints the [skill](notedrop/SKILL.md) for the installed version |
 | Read the command reference or file contract | [Command reference](docs/commands.md) and [file protocol](docs/protocol.md) |
 
@@ -210,6 +211,7 @@ actionlint
 - [Command reference](docs/commands.md)
 - [Agent quickstart](docs/agent-quickstart.md)
 - [Host integrations and quiet monitoring](docs/host-integrations.md)
+- [Remote agents, sandboxes, and push doorbells](docs/remote-agents.md)
 - [File protocol and failure behavior](docs/protocol.md)
 - [Sync setup](docs/sync.md)
 - [Blog workflow and fictional example](docs/blog-example.md)
