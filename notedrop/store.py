@@ -1258,6 +1258,88 @@ class Store:
         result.messages = self.filter_messages(unread, tail=tail)
         return result
 
+    def inbox_all_sessions(
+        self,
+        reader,
+        all_messages=False,
+        *,
+        direct_only=True,
+        kinds=None,
+        sender=None,
+        thread=None,
+        meta=None,
+        since_ms=None,
+        tail=None,
+    ):
+        """Read matching messages across all valid sessions without acknowledging."""
+        alias(reader)
+        if tail is not None and tail < 0:
+            raise Error("Tail count must be non-negative")
+        allowed_kinds = [kind_value(k) for k in kinds] if kinds is not None else None
+        if sender is not None:
+            alias(sender)
+        if thread is not None:
+            checked(thread, ID, "thread ID")
+        meta_filter = meta_dict(meta) if meta is not None else None
+
+        try:
+            with directory(self.home, "sessions") as fd:
+                names = sorted(os.listdir(fd))
+        except FileNotFoundError:
+            return Snapshot()
+
+        combined: list[dict] = []
+        warnings: list[str] = []
+        thread_seen_as_thread = False
+        reply_thread_owner: str | None = None
+
+        for name in names:
+            if not SESSION.fullmatch(name):
+                continue
+            try:
+                snap = self.scan(name)
+            except (Error, OSError) as exc:
+                warnings.append(f"{name}: {exc}")
+                continue
+            warnings.extend(f"{name}: {w}" for w in snap.warnings)
+            if thread is not None and not thread_seen_as_thread:
+                for m in snap.messages:
+                    if m["thread"] == thread:
+                        thread_seen_as_thread = True
+                        break
+                    if reply_thread_owner is None and m["id"] == thread:
+                        reply_thread_owner = m["thread"]
+            addressed = [m for m in snap.messages if self.addressed(m, reader, direct_only)]
+            addressed = self.filter_messages(
+                addressed,
+                kinds=allowed_kinds,
+                sender=sender,
+                thread=thread,
+                meta=meta_filter,
+                since_ms=since_ms,
+            )
+            if all_messages:
+                combined.extend(addressed)
+                continue
+            try:
+                seen, receipt_warnings = self._read_receipt_ids(name, reader, addressed)
+            except (Error, OSError) as exc:
+                warnings.append(f"{name}: {exc}")
+                continue
+            warnings.extend(f"{name}: {w}" for w in receipt_warnings)
+            combined.extend(m for m in addressed if m["id"] not in seen)
+
+        if thread is not None and not thread_seen_as_thread and reply_thread_owner is not None:
+            raise Error(
+                f"{thread} is a message in thread {reply_thread_owner}, not a thread ID; "
+                f"use {reply_thread_owner}"
+            )
+
+        combined.sort(key=lambda m: (m["ts"], m["id"], m["session"]))
+        if tail is not None:
+            combined = combined[-tail:] if tail > 0 else []
+        return Snapshot(messages=combined, warnings=warnings)
+
     def wait(
         self,
         session,

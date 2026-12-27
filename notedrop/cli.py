@@ -271,6 +271,16 @@ def parser():
     inbox = add_cmd("inbox", help="read messages without acknowledging them")
     inbox.add_argument("--all", action="store_true", help="include acknowledged messages")
     inbox.add_argument(
+        "--all-sessions",
+        action="store_true",
+        help="scan all sessions (direct messages only unless --include-broadcasts is set)",
+    )
+    inbox.add_argument(
+        "--include-broadcasts",
+        action="store_true",
+        help="with --all-sessions: include 'all' broadcast messages",
+    )
+    inbox.add_argument(
         "--direct-only", action="store_true", help="exclude 'all' broadcast messages"
     )
     inbox.add_argument("--kind", help="comma-separated message kinds to include")
@@ -721,6 +731,7 @@ def message_summary_dict(message):
     preview = first_line[:120]
     return {
         "id": message["id"],
+        "session": message["session"],
         "ts": message["ts"],
         "from": message["from"],
         "to": message_recipients(message),
@@ -735,24 +746,27 @@ def message_summary_dict(message):
     }
 
 
-def print_message_summary(message, flush=False):
+def print_message_summary(message, flush=False, *, show_session=False):
     subj = message_subject(message)
     label = subj or message["body"].strip().splitlines()[0][:80]
     size = len(message["body"].encode("utf-8"))
+    session_prefix = f"{message['session']}  " if show_session else ""
     print(
-        f"{message['id']}  {timestamp(message['ts'])}  "
+        f"{session_prefix}{message['id']}  {timestamp(message['ts'])}  "
         f"{message['from']} -> {format_recipients(message['to'])}  "
         f"[{message_kind(message)}]  {safe_inline(label)} ({size}B)",
         flush=flush,
     )
 
 
-def print_message(message, flush=False):
+def print_message(message, flush=False, *, show_session=False):
     header = (
         f"{message['id']}  {timestamp(message['ts'])}  "
         f"{message['from']} -> {format_recipients(message['to'])}  [{message_kind(message)}]"
     )
     print(header, flush=flush)
+    if show_session:
+        print(f"session {message['session']}", flush=flush)
     meta_line = f"thread {message['thread']}  reply-to {message['in_reply_to'] or '-'}"
     subj = message_subject(message)
     if subj:
@@ -771,16 +785,16 @@ def print_message(message, flush=False):
     print(flush=flush)
 
 
-def emit_messages(messages, *, as_json=False, summary=False):
+def emit_messages(messages, *, as_json=False, summary=False, show_session=False):
     if as_json:
         payload = [message_summary_dict(m) for m in messages] if summary else messages
         print(_json_dumps(payload))
         return
     for message in messages:
         if summary:
-            print_message_summary(message)
+            print_message_summary(message, show_session=show_session)
         else:
-            print_message(message)
+            print_message(message, show_session=show_session)
 
 
 def markdown(session, messages, warnings, thread=None):
@@ -1711,6 +1725,34 @@ def run(args):
         else:
             print_doctor(report)
         return 0 if report["ok"] else 3
+
+    if args.command == "inbox":
+        if args.all_sessions and args.session is not None:
+            raise Error("Use --session or --all-sessions, not both")
+        if args.include_broadcasts and not args.all_sessions:
+            raise Error("--include-broadcasts requires --all-sessions")
+        if args.direct_only and args.include_broadcasts:
+            raise Error("Use --direct-only or --include-broadcasts, not both")
+        if args.all_sessions:
+            reader = alias(required(config, "alias"))
+            result = store.inbox_all_sessions(
+                reader,
+                args.all,
+                direct_only=not args.include_broadcasts,
+                kinds=parse_kinds(args.kind),
+                sender=args.sender,
+                thread=args.thread,
+                meta=parse_meta_args(args.meta),
+                since_ms=parse_since(args.since),
+                tail=args.tail,
+            )
+            emit_messages(
+                result.messages,
+                as_json=args.json,
+                summary=args.summary,
+                show_session=True,
+            )
+            return warn(result.warnings)
 
     session = args.target_session if args.command == "join" else required(config, "session")
     require_session(store, session)

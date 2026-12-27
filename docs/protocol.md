@@ -25,8 +25,9 @@ Name timestamps are labels, not synchronization clocks.
 milliseconds), and `goal` (UTF-8 text, at most 64 KiB). It is published last
 during creation. Remote sync can still deliver these files in any order.
 Missing metadata or a missing messages directory is an operational error;
-the reader can retry once synchronization completes. `ls` reports invalid
-sessions and continues listing valid ones with exit code 3.
+the reader can retry once synchronization completes. `ls` and
+`inbox --all-sessions` report invalid sessions and continue reading valid
+ones with exit code 3.
 
 `SESSION.md` records the initial goal and labeled fields for any unspecified
 deliverable and success criteria. Record subsequent decisions in messages.
@@ -66,13 +67,16 @@ their first message's ID. Replies address the explicit parent's author (or all
 participants with `reply --all`, preserving `["all"]` on broadcasts) and
 preserve its thread ID. `send --thread ID` can add to a thread whose root is
 not available locally. A reader does not reject an otherwise valid reply
-because its parent is missing. Display ordering uses `(ts, id)` and is not
-causal ordering.
+because its parent is missing. Display ordering uses `(ts, id)` within a session and `(ts, id, session)`
+across sessions in `inbox --all-sessions`, and is not causal ordering.
 
 Aliases match `^[a-z0-9][a-z0-9._-]{0,63}$`. `to` is a non-empty list of 1 to
 64 unique recipient aliases; `["all"]` is reserved for broadcasts and cannot
 be combined with specific aliases. Own broadcasts are excluded from the
-sender's inbox. A direct message including yourself in `to` is allowed. The
+sender's inbox. A direct message including yourself in `to` is allowed. In
+`inbox --all-sessions`, direct messages only are returned by default so
+broadcasts from unrelated sessions do not appear unless
+`--include-broadcasts` is explicitly passed. The
 sender always comes from the resolved CLI identity. That convention does not
 prevent impersonation outside the CLI.
 
@@ -203,7 +207,9 @@ it cannot discover whether an external application also syncs your state.
 ## Output and exits
 
 `send` and `reply` print a message ID, or the full record with `--json`.
-`inbox --json` prints an array. `show ID --json` prints one message object.
+`inbox --json` prints an array (and `--summary --json` includes `"session"`
+for each item; `inbox --all-sessions` text output also shows each message's
+session name). `show ID --json` prints one message object.
 `whoami --json` prints values and sources.
 Read diagnostics go to stderr (`doctor` writes its structured report and issues
 to stdout). Terminal inbox output escapes control characters.
