@@ -2,6 +2,7 @@ import contextlib
 import fnmatch
 import io
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -77,6 +78,72 @@ class SkillCommandTest(unittest.TestCase):
             f"{cli.SKILL_RESOURCE} is not in notedrop package data: {patterns}",
         )
         self.assertTrue(SOURCE.is_file())
+
+    def test_skill_teaches_remote_bot_opt_in_and_join_bakes_shared_home(self):
+        text = SOURCE.read_text(encoding="utf-8")
+        remote_heading = "## Remote and webhook-triggered bots"
+        safety_heading = "## Safety & protocol invariants"
+        self.assertIn(remote_heading, text)
+        self.assertIn(safety_heading, text)
+        self.assertLess(text.index(remote_heading), text.index(safety_heading))
+        for expected in (
+            "AGENTS.md",
+            "~/.notedrop",
+            "--home <shared-root>",
+            "send <bot>",
+            "--kind",
+            "contrib/notedrop-ring",
+            "remote-agents.md",
+        ):
+            self.assertIn(expected, text)
+
+        # Prove the join behavior taught by SKILL.md: passing --home on new/join
+        # bakes that shared root into every generated peer command.
+        shared_home = self.root / "shared-mailbox"
+        state_home = self.root / "state"
+        env = {k: v for k, v in os.environ.items() if not k.startswith("NOTEDROP_")}
+        env.update(NOTEDROP_STATE_HOME=str(state_home), PYTHONPATH=str(REPO))
+        created = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "notedrop",
+                "--home",
+                str(shared_home),
+                "new",
+                "remote-check",
+                "Check shared root propagation",
+            ],
+            env=env,
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(created.returncode, 0, created.stderr)
+        session_name = created.stdout.strip()
+        joined = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "notedrop",
+                "--home",
+                str(shared_home),
+                "--as",
+                "peer",
+                "join",
+                session_name,
+            ],
+            env=env,
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(joined.returncode, 0, joined.stderr)
+        expected_home_flag = shlex.join(["--home", str(shared_home.resolve())])
+        self.assertIn(expected_home_flag, joined.stdout)
+        self.assertIn(f"{expected_home_flag} --session {session_name} --as peer", joined.stdout)
 
 
 if __name__ == "__main__":

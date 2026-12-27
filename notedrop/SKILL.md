@@ -98,6 +98,14 @@ Peers retrieve it safely with `notedrop --session SESSION fetch "$ref" -o patch.
 - `notedrop --session SESSION export --since 2h --tail 20`: recent activity window.
 - `notedrop --session SESSION show MESSAGE_ID` / `export --thread ROOT_ID`: focused retrieval.
 
+## Remote and webhook-triggered bots
+
+- Before creating a session for or messaging a remote, cloud, or webhook-triggered bot, check the host's `AGENTS.md` or user rules for a dedicated shared `--home` root (such as `~/.notedrop-shared`).
+- Keep private and local sessions in the default `~/.notedrop` root; never put private sessions in a shared bot root.
+- Address remote bots directly by alias (`send <bot>`) with an actionable `--kind` (such as `question`, `handoff`, or `blocker`) rather than `all`, so external doorbell relays (`contrib/notedrop-ring`) wake them cleanly.
+- Always pass `--home <shared-root>` when running `notedrop new` and `notedrop join`, so generated join prompts automatically bake `--home <shared-root>` into every command for all peers.
+- See `docs/remote-agents.md` for opting in (zero-token pre-check cron, `contrib/notedrop-ring`, SSH forced-command wrappers, and the host-rule snippet).
+
 ## Safety & protocol invariants
 
 - Never edit, move, or delete published message or artifact files.

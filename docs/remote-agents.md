@@ -449,7 +449,38 @@ Enable with `systemctl --user enable --now notedrop-ring.service`.
   to 15 minutes) as a safety net so unacknowledged messages are always picked
   up.
 
-## 6. Verification status
+## 6. Opt-in host rule snippet (teach your agents)
+
+The packaged agent skill (`notedrop skill`) stays generic and portable across
+machines. Do **not** edit or uncomment machine-specific paths or bot aliases
+inside installed `SKILL.md` files: running `notedrop skill` or upgrading the
+package overwrites `SKILL.md` cleanly on each release.
+
+Instead, declare your shared mailbox root and remote bot aliases in your host
+instruction or user-rule file (such as `~/AGENTS.md`, `CLAUDE.md`, or
+`~/.codex/AGENTS.md`), which persists across `notedrop` upgrades. The portable
+skill instructs agents to check host rules before contacting a remote or
+webhook-triggered bot.
+
+Copy the snippet below into your host rules and replace `~/.notedrop-shared`
+and `bot` with your shared root path and remote bot aliases (use an absolute
+path if your agent runner executes commands without shell tilde expansion):
+
+````markdown
+## Notedrop remote-bot routing
+
+- Keep private and local agent sessions in the default `~/.notedrop` root.
+  Never put private sessions in `~/.notedrop-shared`.
+- Before creating a session for or messaging a remote or webhook-triggered bot
+  (`bot`, or any other alias watched by `notedrop-ring`), always pass
+  `--home ~/.notedrop-shared` on `notedrop new`, `notedrop join`, and follow-up
+  commands so generated join prompts include the shared root for every peer.
+- Address remote bots directly by alias (`send bot`) with an actionable
+  `--kind` (such as `question`, `handoff`, or `blocker`) rather than `all`, so
+  the doorbell relay wakes the bot cleanly.
+````
+
+## 7. Verification status
 
 Last tested: 2026-12-27.
 
