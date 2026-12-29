@@ -225,6 +225,21 @@ class RelayTest(unittest.TestCase):
                 self.assertEqual(list(child.iterdir()), [])
                 self.assertFalse(self.ledger.exists())
 
+    def test_allows_search_only_ancestor_for_relay_state(self):
+        ancestor = self.root / "search_only_home"
+        state_dir = ancestor / "relay"
+        state_dir.mkdir(parents=True)
+        os.chmod(state_dir, 0o700)
+        os.chmod(ancestor, 0o100)
+        self.addCleanup(os.chmod, ancestor, 0o700)
+        ledger = state_dir / "ledger.sqlite3"
+        health = state_dir / "health.json"
+        self.ring("--enroll", "--ledger", str(ledger), "--health-file", str(health))
+        status = json.loads(
+            self.ring("--status", "--ledger", str(ledger), "--health-file", str(health))
+        )
+        self.assertTrue(status["ok"])
+
     def test_crash_during_hook_preserves_attempt_and_budget(self):
         session = self.store.new("crash", "Crash recovery")
         self.ring("--enroll")

@@ -233,31 +233,95 @@ def _ensure_not_symlink_or_dir(path: Path, label: str) -> None:
         raise RingError(f"{label} must be a regular file: {path}")
 
 
+def _check_ancestors_no_symlinks(path: Path, label: str) -> None:
+    cur = Path("/")
+    for part in path.parts[1:]:
+        if part == "..":
+            cur = cur.parent
+            continue
+        cur = cur / part
+        st = os.lstat(cur)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise RingError(f"{label} directory must not traverse symlinks: {cur}")
+
+
 def _walk_state_dir(dir_path: Path, label: str, *, create: bool) -> None:
     """Check components before resolution. Only chmod a directory opened without links."""
     path = dir_path.absolute()
     # macOS supplies these aliases for /private directories.
     if sys.platform == "darwin" and path.parts[1:2] in (("tmp",), ("var",), ("etc",)):
         path = Path("/private").joinpath(*path.parts[1:])
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd = os.open("/", flags)
+    parts = path.parts[1:]
+    leaf_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    walk_flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd: int | None = None
+    cur = Path("/")
     try:
-        for index, part in enumerate(path.parts[1:], start=1):
-            try:
-                child = os.open(part, flags, dir_fd=fd)
-            except FileNotFoundError:
-                if ".." in path.parts[index + 1 :]:
-                    raise RingError(
-                        f"{label} cannot traverse a missing directory: {path}"
-                    ) from None
-                if not create:
-                    return
-                with contextlib.suppress(FileExistsError):
-                    os.mkdir(part, 0o700, dir_fd=fd)
-                child = os.open(part, flags, dir_fd=fd)
-            fd, previous = child, fd
-            os.close(previous)
+        fd = os.open("/", walk_flags)
+        for index, part in enumerate(parts):
+            is_last = index == len(parts) - 1
+            step_flags = leaf_flags if is_last else walk_flags
+            next_path = cur.parent if part == ".." else cur / part
+            if fd is not None:
+                try:
+                    child = os.open(part, step_flags, dir_fd=fd)
+                except PermissionError:
+                    if is_last:
+                        raise
+                    st = os.stat(part, dir_fd=fd, follow_symlinks=False)
+                    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                        raise RingError(
+                            f"{label} directory must not traverse symlinks: {next_path}"
+                        ) from None
+                    os.close(fd)
+                    fd = None
+                    cur = next_path
+                    continue
+                except FileNotFoundError:
+                    if ".." in parts[index + 1 :]:
+                        raise RingError(
+                            f"{label} cannot traverse a missing directory: {path}"
+                        ) from None
+                    if not create:
+                        return
+                    with contextlib.suppress(FileExistsError):
+                        os.mkdir(part, 0o700, dir_fd=fd)
+                    child = os.open(part, step_flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+                cur = next_path
+            else:
+                try:
+                    if is_last:
+                        fd = os.open(next_path, leaf_flags)
+                    else:
+                        st = os.lstat(next_path)
+                        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                            raise RingError(
+                                f"{label} directory must not traverse symlinks: {next_path}"
+                            ) from None
+                except FileNotFoundError:
+                    if ".." in parts[index + 1 :]:
+                        raise RingError(
+                            f"{label} cannot traverse a missing directory: {path}"
+                        ) from None
+                    if not create:
+                        return
+                    with contextlib.suppress(FileExistsError):
+                        os.mkdir(next_path, 0o700)
+                    if is_last:
+                        fd = os.open(next_path, leaf_flags)
+                    else:
+                        st = os.lstat(next_path)
+                        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                            raise RingError(
+                                f"{label} directory must not traverse symlinks: {next_path}"
+                            ) from None
+                cur = next_path
         if create:
+            if fd is None:
+                fd = os.open(cur, leaf_flags)
+            _check_ancestors_no_symlinks(path, label)
             st = os.fstat(fd)
             if st.st_mode & stat.S_ISVTX or os.path.samestat(st, os.stat("/")):
                 raise RingError(f"{label} parent must be a dedicated private directory: {path}")
@@ -268,12 +332,15 @@ def _walk_state_dir(dir_path: Path, label: str, *, create: bool) -> None:
                 raise RingError(f"{label} parent directory is not owned by current user: {path}")
             if st.st_mode & 0o077:
                 os.fchmod(fd, 0o700)
+    except RingError:
+        raise
     except OSError as exc:
         raise RingError(
             f"Cannot open {label} directory without following symlinks: {path}: {exc}"
         ) from exc
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
 
 
 def _ensure_private_dir(dir_path: Path, label: str) -> None:
