@@ -334,25 +334,24 @@ def _check_output_parent(parent_fd: int, protected_roots: tuple[Path, ...]) -> N
             continue
         protected.add((info.st_dev, info.st_ino))
 
-    fd = os.dup(parent_fd)
-    try:
-        while True:
-            info = os.fstat(fd)
-            if (info.st_dev, info.st_ino) in protected:
-                raise Error("Output must be outside the NoteDrop mailbox and state directories")
-            # A destination can also belong to a session under a different home.
-            with contextlib.suppress(FileNotFoundError):
-                metadata = os.stat("session.json", dir_fd=fd, follow_symlinks=False)
-                messages = os.stat("messages", dir_fd=fd, follow_symlinks=False)
-                if stat.S_ISREG(metadata.st_mode) and stat.S_ISDIR(messages.st_mode):
-                    raise Error("Output must be outside NoteDrop session directories")
-            parent = os.open("..", os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
-            fd, previous = parent, fd
-            os.close(previous)
-            if os.path.samestat(info, os.fstat(fd)):
-                break
-    finally:
-        os.close(fd)
+    rel = "."
+    prev_info = None
+    while True:
+        info = os.fstat(parent_fd) if rel == "." else os.stat(rel, dir_fd=parent_fd)
+        if prev_info is not None and os.path.samestat(prev_info, info):
+            break
+        if (info.st_dev, info.st_ino) in protected:
+            raise Error("Output must be outside the NoteDrop mailbox and state directories")
+        # A destination can also belong to a session under a different home.
+        meta_path = "session.json" if rel == "." else f"{rel}/session.json"
+        msg_path = "messages" if rel == "." else f"{rel}/messages"
+        with contextlib.suppress(FileNotFoundError):
+            metadata = os.stat(meta_path, dir_fd=parent_fd, follow_symlinks=False)
+            messages = os.stat(msg_path, dir_fd=parent_fd, follow_symlinks=False)
+            if stat.S_ISREG(metadata.st_mode) and stat.S_ISDIR(messages.st_mode):
+                raise Error("Output must be outside NoteDrop session directories")
+        prev_info = info
+        rel = ".." if rel == "." else f"{rel}/.."
 
 
 def write_output_file(

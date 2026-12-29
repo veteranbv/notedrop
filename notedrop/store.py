@@ -1414,7 +1414,17 @@ class Store:
         ) as fd:
             claimed = try_claim(fd, deadline=deadline)
             if claimed is None:
-                return Snapshot(), True
+                final = _read_inbox()
+                quorum_met = (
+                    bool(final.messages)
+                    if expect_set is None
+                    else expect_set.issubset({m["from"] for m in final.messages})
+                )
+                if quorum_met:
+                    return final, False
+                if expect_set is not None:
+                    return Snapshot(messages=final.messages, warnings=final.warnings), True
+                return Snapshot(messages=[], warnings=final.warnings), True
             if not claimed:
                 raise Error(f"Alias {reader} already has an active local wait in {session}")
             return self._wait_poll(session, _read_inbox, expect_set, deadline, interval, settle)

@@ -106,6 +106,53 @@ class MailboxTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 4, proc.stderr)
         self.assertEqual(json.loads(proc.stdout), [])
 
+    def test_fetch_allows_search_only_ancestor(self):
+        source = self.root / "payload"
+        source.write_bytes(b"ok-search-only")
+        ref = self.store.attach(self.session, source)["ref"]
+        ancestor = self.root / "search_only"
+        dest_dir = ancestor / "out"
+        dest_dir.mkdir(parents=True)
+        os.chmod(ancestor, 0o100)
+        self.addCleanup(os.chmod, ancestor, 0o700)
+        target = dest_dir / "fetched.bin"
+        with (
+            patch.dict(os.environ, self.env, clear=True),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(cli.main(["fetch", ref, "-o", str(target)]), 0)
+        self.assertEqual(target.read_bytes(), b"ok-search-only")
+
+    def test_wait_timeout_under_shared_probe_preserves_partial_quorum(self):
+        self.store.send(self.session, "alice", "bob", "Already here")
+        with fs.directory(
+            self.store.state_home, self.store.root_id, self.session, ".claims", "bob", create=True
+        ) as probe:
+            self.assertTrue(fs.try_claim(probe, probe=True))
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "notedrop",
+                    "wait",
+                    "--expect",
+                    "alice,carol",
+                    "--timeout",
+                    "0.1",
+                    "--json",
+                ],
+                cwd=REPO,
+                env=self.env,
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+        self.assertEqual(proc.returncode, 4, proc.stderr)
+        msgs = json.loads(proc.stdout)
+        self.assertEqual([m["from"] for m in msgs], ["alice"])
+        self.assertIn("timed out waiting for: carol (received from: alice)", proc.stderr)
+
     def test_wait_wakes_on_first_scan_warning(self):
         fingerprint = Store.messages_fingerprint
         arrival = self.path / "messages" / "arrival.json"
