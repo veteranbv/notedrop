@@ -4,15 +4,15 @@
 \* The local lock behind "one wait per alias": two waits and two joins that name the same
 \* alias on one machine. The lock is flock() on `.claims/<alias>/`.
 \*
-\* 1. Store.wait() (notedrop/store.py:1412-1417) claims the lock with fs.try_claim()
-\*    (notedrop/fs.py:208-221) and holds it exclusively until it ends. A second wait is refused.
+\* 1. Store.wait() (notedrop/store.py:1412-1420) claims the lock with fs.try_claim()
+\*    (notedrop/fs.py:208-227) and holds it exclusively until it ends. A second wait is refused.
 \* 2. Store.join_warnings() (notedrop/store.py:1169-1196) shares the lock for a moment to see
 \*    whether a wait runs, and warns if it cannot.
 \*
 \* A probe blocks an exclusive attempt too. A wait that started during a join was refused with
 \* "already has an active local wait" although there was none. So a wait that fails to get the
 \* exclusive lock tries a shared one: only another wait makes that fail as well. If it succeeds,
-\* the wait drops it, sleeps and starts over.
+\* the wait drops it and retries unless its deadline has expired.
 \*
 \* Not modeled: other machines and other state directories, which cannot see the lock.
 
@@ -33,7 +33,7 @@ vars == <<pc, exclusive, shared, falseRefusal, falseWarning>>
 
 TypeOK ==
     /\ pc \in [Procs -> {"start", "blocked", "checked", "waiting", "looking",
-                         "refused", "ended"}]
+                         "refused", "timed_out", "ended"}]
     /\ exclusive \subseteq Procs
     /\ shared \subseteq Procs
     /\ falseRefusal \in BOOLEAN
@@ -80,6 +80,12 @@ WaitIsRefused(w) ==
     /\ Goto(w, "refused")
     /\ UNCHANGED <<exclusive, shared, falseWarning>>
 
+WaitTimesOut(w) ==
+    /\ pc[w] = "checked"
+    /\ shared' = shared \ {w}
+    /\ Goto(w, "timed_out")
+    /\ UNCHANGED <<exclusive, falseRefusal, falseWarning>>
+
 WaitRetries(w) ==
     /\ pc[w] = "checked"
     /\ shared' = shared \ {w}
@@ -110,7 +116,7 @@ Ends(p) ==
     /\ UNCHANGED <<falseRefusal, falseWarning>>
 
 Terminated ==
-    /\ \A p \in Procs : pc[p] \in {"refused", "ended"}
+    /\ \A p \in Procs : pc[p] \in {"refused", "timed_out", "ended"}
     /\ UNCHANGED vars
 
 Next ==
@@ -120,6 +126,7 @@ Next ==
         \/ WaitFindsOnlyProbes(w)
         \/ WaitIsRefused(w)
         \/ WaitRetries(w)
+        \/ WaitTimesOut(w)
     \/ \E j \in Joins : JoinLooks(j) \/ JoinWarns(j)
     \/ \E p \in Procs : Ends(p)
     \/ Terminated
@@ -132,7 +139,7 @@ Spec ==
     /\ \A w \in Waits :
         /\ SF_vars(WaitClaims(w))
         /\ WF_vars(WaitIsBlocked(w) \/ WaitFindsOnlyProbes(w) \/ WaitIsRefused(w)
-                   \/ WaitRetries(w))
+                   \/ WaitRetries(w) \/ WaitTimesOut(w))
 
 OneWaitPerAlias ==
     /\ Cardinality(exclusive) <= 1
@@ -142,7 +149,7 @@ NoFalseRefusal == ~falseRefusal
 NoFalseWarning == ~falseWarning
 
 NoLockLeftBehind ==
-    \A p \in Procs : pc[p] \in {"start", "blocked", "refused", "ended"}
+    \A p \in Procs : pc[p] \in {"start", "blocked", "refused", "timed_out", "ended"}
         => p \notin (exclusive \cup shared)
 
 \* Two waits could pass the shared lock back and forth forever if they stayed exactly in step.
@@ -150,6 +157,6 @@ NoLockLeftBehind ==
 \* again and again. That is the assumption on the left.
 EveryWaitGetsAnAnswer ==
     []<>(shared = {}) =>
-        \A w \in Waits : (pc[w] = "start") ~> (pc[w] \in {"waiting", "refused", "ended"})
+        \A w \in Waits : (pc[w] = "start") ~> (pc[w] \in {"waiting", "refused", "timed_out", "ended"})
 
 ====

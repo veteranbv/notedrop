@@ -224,7 +224,9 @@ repository ships two standalone Python 3.11+ stdlib-only scripts under
   solely responsible for reading and acknowledging messages.
 - **Strict path isolation:** `--home` has no default (you must name the exact
   root explicitly). `notedrop-ring` refuses to start if `--ledger` or
-  `--health-file` (or their parent directories) overlap `--home`.
+  `--health-file` (or their parent directories) overlap `--home`. Use real
+  directories for both state paths. The relay checks for symlink ancestors
+  before resolving paths or changing permissions.
 - **Frozen retry batches:** Once a collecting batch settles, its membership
   and `event_id` freeze permanently. Retries reuse the exact same `event_id`
   so the receiver can deduplicate wakes, while new messages arriving during a
@@ -232,6 +234,7 @@ repository ships two standalone Python 3.11+ stdlib-only scripts under
 - **Revocation before retry:** In `--scope enrolled-sessions` mode, removing a
   session from `--session` marks any pending or retrying batch whose member
   sessions are all unenrolled as `revoked` with zero hook execution.
+  This check runs every cycle, including during settling and retry backoff.
 
 ### Step 1: Enroll the ledger
 
@@ -424,10 +427,15 @@ Enable with `systemctl --user enable --now notedrop-ring.service`.
 - **Monitor health:** Point your health check at `--health-file`. It updates
   atomically (`0600`) after every cycle and sets `"ok": false` if scanning
   fails, any batch is parked, or the hourly wake budget is paused.
+  In shared-root mode, a missing home makes both health and status unhealthy.
+  An existing home with no sessions is a valid empty mailbox.
 - **Hourly wake budget:** `--max-rings-per-hour` (default `30`) is persisted
   in SQLite across restarts. When exhausted, `notedrop-ring` pauses dispatch,
   sets `"budget_paused": true`, logs a warning, and resumes automatically once
   the sliding 1-hour window opens without dropping pending batches.
+  The relay commits each attempt, cooldown and retry or parking decision
+  before launching the hook. A crash can consume an attempt even if the hook
+  never started. An event with exit code `256` has an unknown outcome.
 - **Dead-letter recovery:** After `--max-attempts` (default `6`) failed hook
   attempts, a batch moves to `parked`, stops retrying so it cannot stall newer
   healthy batches, and sets `"ok": false`. After fixing the webhook target,

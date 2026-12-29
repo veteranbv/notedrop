@@ -1,8 +1,8 @@
 ---- MODULE QuorumWait ----
 \* @covers: notedrop/store.py
 \* @covers: notedrop/cli.py
-\* Quorum and final timeout scan in notedrop/store.py:1397-1450.
-\* Partial output and missing peers in notedrop/cli.py:1985-2012.
+\* Quorum and final timeout scan in notedrop/store.py:1397-1458.
+\* Partial output and missing peers in notedrop/cli.py:1992-2019.
 \* Permanent TLA+ model of notedrop quorum `wait --expect P1,P2` (exit codes 0/3/4/130/143).
 \* Models Store.wait(..., expect={"P1", "P2"}) with two expected peers plus an optional
 \* unrelated/unreadable file, baseline fp-before-inbox ordering, quorum settle, warning
@@ -121,9 +121,11 @@ Init ==
 BaselineFP ==
     /\ pc = "init_fp"
     /\ fp' = dirVersion
+    \* Only files present at the baseline can supply preexisting warnings.
+    /\ initialWarnings' = InboxWarnings
     /\ pc' = "init_inbox"
     /\ UNCHANGED <<msg, receipts, externalAcks, badFile, dirVersion,
-                   knownWarnings, initialWarnings, beforeNew, attempt, needsRescan,
+                   knownWarnings, beforeNew, attempt, needsRescan,
                    hasDeadline, deadlinePassed, settleTruncated, exitCode,
                    returnedMsgs, waitWroteReceipt>>
 
@@ -136,8 +138,8 @@ InitialInbox ==
            /\ UNCHANGED <<knownWarnings, initialWarnings>>
        ELSE
            /\ pc' = "loop"
-           /\ knownWarnings' = InboxWarnings
-           /\ initialWarnings' = InboxWarnings
+           /\ knownWarnings' = InboxWarnings \cap initialWarnings
+           /\ UNCHANGED initialWarnings
            /\ UNCHANGED <<exitCode, returnedMsgs>>
     /\ UNCHANGED <<msg, receipts, externalAcks, badFile, dirVersion, fp,
                    beforeNew, attempt, needsRescan, hasDeadline, deadlinePassed,

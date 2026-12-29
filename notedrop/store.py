@@ -1412,7 +1412,10 @@ class Store:
         with directory(
             self.state_home, self.root_id, session, ".claims", reader, create=True
         ) as fd:
-            if not try_claim(fd):
+            claimed = try_claim(fd, deadline=deadline)
+            if claimed is None:
+                return Snapshot(), True
+            if not claimed:
                 raise Error(f"Alias {reader} already has an active local wait in {session}")
             return self._wait_poll(session, _read_inbox, expect_set, deadline, interval, settle)
 
@@ -1438,7 +1441,12 @@ class Store:
         fingerprint, result = self.baseline_and_read(session, _read_inbox)
         if _quorum_met(result.messages):
             return result, False
-        known_warnings = set(result.warnings)
+        # A file can arrive or change between the baseline and the first read.
+        # Only suppress warnings attributable to unchanged, preexisting files.
+        unchanged = {entry[0] for entry in fingerprint.intersection(result._file_entries or ())}
+        known_warnings = {
+            w for w in result.warnings if result._warning_files.get(w, frozenset()) <= unchanged
+        }
 
         def _final_timeout_check():
             final = _read_inbox()
@@ -1556,8 +1564,6 @@ class Store:
             pass
 
         to_create = [mid for mid in unique_ids if mid not in already_valid]
-        if not to_create:
-            return result.warnings
 
         completed = []
         with directory(self.state_home, *parts, create=True) as fd:
@@ -1570,7 +1576,8 @@ class Store:
                             read_bytes(fd, message_id, 0)
                         completed.append(message_id)
                 finally:
-                    # A racing creator may have closed the file without syncing the directory.
+                    # Sync even if every receipt already exists. An earlier attempt
+                    # or a racing creator may have left directory durability uncertain.
                     os.fsync(fd)
             except (Error, OSError) as exc:
                 if completed:

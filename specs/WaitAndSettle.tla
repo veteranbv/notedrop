@@ -2,19 +2,19 @@
 \* @covers: notedrop/store.py
 \* @covers: notedrop/cli.py
 \* The two readable files stand for different expected peers after filtering.
-\* Terminal states commit the result before output (notedrop/cli.py:1985-2012).
-\* A missing session fails before any wait state is entered (notedrop/cli.py:1758).
+\* Terminal states commit the result before output (notedrop/cli.py:1992-2019).
+\* A missing session fails before any wait state is entered (notedrop/cli.py:1760).
 \* A --thread value that is a reply's own ID also fails outside this model (notedrop/store.py:1119).
 \* That can only happen while no message matches, so it never discards a result.
-\* A reader that closes stdout does not change that result (notedrop/cli.py:2138-2148).
+\* A reader that closes stdout does not change that result (notedrop/cli.py:2145-2155).
 \* Fixed-design TLA+ model of notedrop `wait` (exit codes 0/3/4/130/143).
 \* Fixes verified here:
-\* 1. notedrop/store.py:1474-1481 (MsgSettleInbox): when result.messages becomes empty during
+\* 1. notedrop/store.py:1482-1489 (MsgSettleInbox): when result.messages becomes empty during
 \*    message settle (concurrent ack or conflict copy arriving for m1), do NOT
 \*    blindly execute `known_warnings.update(result.warnings)`. Fall through to
 \*    the new-warning check so newly arrived conflicts / malformed files settle
 \*    and wake `wait` with exit code 3 instead of being swallowed forever.
-\* 2. notedrop/store.py:1493-1499 (WarnSettleTruncatedByDeadline): if remaining < settle_window,
+\* 2. notedrop/store.py:1501-1507 (WarnSettleTruncatedByDeadline): if remaining < settle_window,
 \*    sleep remaining and invoke `_final_timeout_check()` (exit 0 or exit 4 timeout),
 \*    never returning premature exit 3 after an incomplete settle window.
 
@@ -108,8 +108,10 @@ Init ==
 BaselineFP ==
     /\ pc = "init_fp"
     /\ fp' = dirVersion
+    \* Only files present at the baseline can supply preexisting warnings.
+    /\ initialWarnings' = InboxWarnings
     /\ pc' = "init_inbox"
-    /\ UNCHANGED <<expectBoth, m1, badFile, dirVersion, knownWarnings, initialWarnings, attempt,
+    /\ UNCHANGED <<expectBoth, m1, badFile, dirVersion, knownWarnings, attempt,
                    hasDeadline, deadlinePassed, settleTruncated, exitCode,
                    deliveredMsg, waitWroteReceipt>>
 
@@ -122,8 +124,8 @@ InitialInbox ==
            /\ UNCHANGED <<knownWarnings, initialWarnings>>
        ELSE
            /\ pc' = "loop"
-           /\ knownWarnings' = InboxWarnings
-           /\ initialWarnings' = InboxWarnings
+           /\ knownWarnings' = InboxWarnings \cap initialWarnings
+           /\ UNCHANGED initialWarnings
            /\ UNCHANGED <<exitCode, deliveredMsg>>
     /\ UNCHANGED <<expectBoth, m1, badFile, dirVersion, fp, attempt, hasDeadline,
                    deadlinePassed, settleTruncated, waitWroteReceipt>>
@@ -195,7 +197,7 @@ MsgSettleFP ==
                    hasDeadline, deadlinePassed, settleTruncated, exitCode,
                    deliveredMsg, waitWroteReceipt>>
 
-\* FIXED notedrop/store.py:1474-1481: do NOT swallow new warnings into known_warnings!
+\* FIXED notedrop/store.py:1482-1489: do NOT swallow new warnings into known_warnings!
 MsgSettleInbox ==
     /\ pc = "msg_settle_inbox"
     /\ IF Ready THEN
@@ -236,7 +238,7 @@ WarnSettleFullSleep ==
                    attempt, hasDeadline, deadlinePassed, exitCode, deliveredMsg,
                    waitWroteReceipt>>
 
-\* FIXED notedrop/store.py:1493-1499: if remaining < settle_window, sleep remaining and run
+\* FIXED notedrop/store.py:1501-1507: if remaining < settle_window, sleep remaining and run
 \* _final_timeout_check() (exit 0 if readable by deadline, else exit 4 timeout).
 WarnSettleTruncatedByDeadline ==
     /\ pc = "warn_settling"
