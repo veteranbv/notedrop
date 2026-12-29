@@ -205,11 +205,12 @@ def _try_flock(fd: int, operation: int) -> bool:
     return True
 
 
-def try_claim(fd: int, *, probe: bool = False) -> bool:
+def try_claim(fd: int, *, probe: bool = False, deadline: float | None = None) -> bool | None:
     """Hold a local lock until the directory descriptor closes. Never unlink its inode.
 
     Only a claim is exclusive. A probe shares the lock for a moment, which also blocks
     a claim, so only a failed shared attempt proves that someone else holds the claim.
+    Return None if the wait deadline expires while a probe holds the lock.
     """
     if probe:
         return _try_flock(fd, fcntl.LOCK_SH)
@@ -217,7 +218,12 @@ def try_claim(fd: int, *, probe: bool = False) -> bool:
         if not _try_flock(fd, fcntl.LOCK_SH):
             return False
         fcntl.flock(fd, fcntl.LOCK_UN)
-        time.sleep(0.01)
+        delay = 0.01
+        if deadline is not None:
+            delay = min(delay, deadline - time.monotonic())
+            if delay <= 0:
+                return None
+        time.sleep(delay)
     return True
 
 
@@ -318,7 +324,39 @@ def dir_fingerprint(
     return frozenset(entries)
 
 
-def write_output_file(path: Path, data: bytes, *, force: bool = False) -> None:
+def _check_output_parent(parent_fd: int, protected_roots: tuple[Path, ...]) -> None:
+    """Check the actual directory used for staging, including paths through aliases."""
+    protected = set()
+    for root in protected_roots:
+        try:
+            info = os.stat(root)
+        except FileNotFoundError:
+            continue
+        protected.add((info.st_dev, info.st_ino))
+
+    rel = "."
+    prev_info = None
+    while True:
+        info = os.fstat(parent_fd) if rel == "." else os.stat(rel, dir_fd=parent_fd)
+        if prev_info is not None and os.path.samestat(prev_info, info):
+            break
+        if (info.st_dev, info.st_ino) in protected:
+            raise Error("Output must be outside the NoteDrop mailbox and state directories")
+        # A destination can also belong to a session under a different home.
+        meta_path = "session.json" if rel == "." else f"{rel}/session.json"
+        msg_path = "messages" if rel == "." else f"{rel}/messages"
+        with contextlib.suppress(FileNotFoundError):
+            metadata = os.stat(meta_path, dir_fd=parent_fd, follow_symlinks=False)
+            messages = os.stat(msg_path, dir_fd=parent_fd, follow_symlinks=False)
+            if stat.S_ISREG(metadata.st_mode) and stat.S_ISDIR(messages.st_mode):
+                raise Error("Output must be outside NoteDrop session directories")
+        prev_info = info
+        rel = ".." if rel == "." else f"{rel}/.."
+
+
+def write_output_file(
+    path: Path, data: bytes, *, force: bool = False, protected_roots: tuple[Path, ...] = ()
+) -> None:
     """Atomically write bytes to path without following symlinks; refuse overwrite unless force."""
     target = Path(path)
     leaf = target.name
@@ -331,6 +369,8 @@ def write_output_file(path: Path, data: bytes, *, force: bool = False) -> None:
             raise Error(f"Output destination is not a regular file: {target}") from None
         raise
     try:
+        if protected_roots:
+            _check_output_parent(parent_fd, protected_roots)
         try:
             info = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:

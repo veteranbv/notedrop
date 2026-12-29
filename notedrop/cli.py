@@ -490,7 +490,9 @@ def parser():
 
     fetch = add_cmd("fetch", help="read an immutable session artifact")
     fetch.add_argument("name", help="artifact name or 'artifact:<name>' reference")
-    fetch.add_argument("-o", "--output", help="write bytes to this file instead of stdout")
+    fetch.add_argument(
+        "-o", "--output", help="write to a file outside NoteDrop mail and state directories"
+    )
     fetch.add_argument(
         "--force", action="store_true", help="overwrite an existing regular file at --output"
     )
@@ -1925,7 +1927,12 @@ def run(args):
             raise Error("Output path must be non-empty")
         data = store.fetch_artifact(session, args.name)
         if args.output is not None:
-            write_output_file(Path(args.output), data, force=args.force)
+            write_output_file(
+                Path(args.output),
+                data,
+                force=args.force,
+                protected_roots=(store.home, store.state_home),
+            )
         else:
             sys.stdout.buffer.write(data)
             sys.stdout.buffer.flush()

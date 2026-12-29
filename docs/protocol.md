@@ -158,7 +158,10 @@ configured data and state roots. Regular-file checks and nonblocking opens
 also avoid treating devices or FIFOs as messages. Configured roots themselves
 are resolved explicitly, allowing a user-chosen path through a symlink.
 `fetch -o PATH` writes via `O_NOFOLLOW` and `O_EXCL` by default, refusing to
-overwrite an existing file unless `--force` is supplied.
+overwrite an existing file unless `--force` is supplied. Both modes refuse
+destinations inside the configured data or state root, including paths through
+symlinks. A directory containing `session.json` and `messages/` also protects
+its entire subtree when fetching from a different data root.
 
 If a filesystem cannot publish safely, the command fails without a fallback
 that replaces existing files. If an error occurs after publication, the
@@ -183,6 +186,7 @@ against valid, locally available messages addressed to the selected reader.
 If a disk error interrupts a multi-ID ack, a subset may exist; retrying the
 same IDs is safe. On a partial batch error, stderr lists receipts written or
 verified before failure. If directory sync fails, durability is uncertain.
+An explicit retry syncs the directory even if all receipts already exist.
 
 `inbox`, `wait`, `tail`, `show`, `reply`, `status`, `brief`, `threads`, `tree`,
 `search`, `doctor`, and `export` do not acknowledge.
@@ -192,7 +196,8 @@ A second waiter with the same local identity exits 2. Empty directories
 remain after exit, but the lock releases on close or process death. `join`
 checks active waits, local receipt directories and message participants
 without reserving the alias, and a wait that starts during that check is not
-refused. Warnings are advisory. Separate state roots
+refused. Time spent waiting for a join probe counts toward `--timeout`.
+Warnings are advisory. Separate state roots
 and other machines cannot see the lock. Use distinct aliases for each agent.
 
 Wait polls message files. External receipt changes alone do not trigger a

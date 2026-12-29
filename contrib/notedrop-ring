@@ -233,56 +233,118 @@ def _ensure_not_symlink_or_dir(path: Path, label: str) -> None:
         raise RingError(f"{label} must be a regular file: {path}")
 
 
-def _ensure_private_dir(dir_path: Path, label: str) -> None:
-    """Ensure a dedicated 0700 state directory owned by the current user exists."""
-    home_dir: Path | None = None
-    with contextlib.suppress(RuntimeError):
-        home_dir = canonical_path(Path.home())
-    if dir_path == Path("/") or (home_dir is not None and dir_path == home_dir):
-        raise RingError(
-            f"{label} parent directory must be a dedicated private subdirectory, not {dir_path}"
-        )
-
-    missing: list[Path] = []
-    cur = dir_path
-    while True:
-        try:
-            st = os.lstat(cur)
-        except FileNotFoundError:
-            missing.append(cur)
-            parent = cur.parent
-            if parent == cur:
-                break
-            cur = parent
+def _check_ancestors_no_symlinks(path: Path, label: str) -> None:
+    cur = Path("/")
+    for part in path.parts[1:]:
+        if part == "..":
+            cur = cur.parent
             continue
-        if stat.S_ISLNK(st.st_mode):
-            raise RingError(f"{label} directory path component is a symlink: {cur}")
-        if not stat.S_ISDIR(st.st_mode):
-            raise RingError(f"{label} directory ancestor is not a directory: {cur}")
-        break
+        cur = cur / part
+        st = os.lstat(cur)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise RingError(f"{label} directory must not traverse symlinks: {cur}")
 
-    if not missing:
-        st = os.lstat(dir_path)
-        if st.st_mode & stat.S_ISVTX:
-            raise RingError(
-                f"{label} parent directory must be a dedicated private subdirectory, "
-                f"not sticky directory {dir_path}"
-            )
-        if st.st_uid != os.geteuid():
-            raise RingError(f"{label} parent directory is not owned by current user: {dir_path}")
-        if (st.st_mode & 0o077) != 0:
-            os.chmod(dir_path, 0o700)
-        return
 
-    for target in reversed(missing):
-        try:
-            os.mkdir(target, 0o700)
-        except FileExistsError:
-            st = os.lstat(target)
-            if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
-                msg = f"{label} directory component is not a directory: {target}"
-                raise RingError(msg) from None
-        os.chmod(target, 0o700)
+def _walk_state_dir(dir_path: Path, label: str, *, create: bool) -> None:
+    """Check components before resolution. Only chmod a directory opened without links."""
+    path = dir_path.absolute()
+    # macOS supplies these aliases for /private directories.
+    if sys.platform == "darwin" and path.parts[1:2] in (("tmp",), ("var",), ("etc",)):
+        path = Path("/private").joinpath(*path.parts[1:])
+    parts = path.parts[1:]
+    leaf_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    walk_flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd: int | None = None
+    cur = Path("/")
+    try:
+        fd = os.open("/", walk_flags)
+        for index, part in enumerate(parts):
+            is_last = index == len(parts) - 1
+            step_flags = leaf_flags if is_last else walk_flags
+            next_path = cur.parent if part == ".." else cur / part
+            if fd is not None:
+                try:
+                    child = os.open(part, step_flags, dir_fd=fd)
+                except PermissionError:
+                    if is_last:
+                        raise
+                    st = os.stat(part, dir_fd=fd, follow_symlinks=False)
+                    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                        raise RingError(
+                            f"{label} directory must not traverse symlinks: {next_path}"
+                        ) from None
+                    os.close(fd)
+                    fd = None
+                    cur = next_path
+                    continue
+                except FileNotFoundError:
+                    if ".." in parts[index + 1 :]:
+                        raise RingError(
+                            f"{label} cannot traverse a missing directory: {path}"
+                        ) from None
+                    if not create:
+                        return
+                    with contextlib.suppress(FileExistsError):
+                        os.mkdir(part, 0o700, dir_fd=fd)
+                    child = os.open(part, step_flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+                cur = next_path
+            else:
+                try:
+                    if is_last:
+                        fd = os.open(next_path, leaf_flags)
+                    else:
+                        st = os.lstat(next_path)
+                        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                            raise RingError(
+                                f"{label} directory must not traverse symlinks: {next_path}"
+                            ) from None
+                except FileNotFoundError:
+                    if ".." in parts[index + 1 :]:
+                        raise RingError(
+                            f"{label} cannot traverse a missing directory: {path}"
+                        ) from None
+                    if not create:
+                        return
+                    with contextlib.suppress(FileExistsError):
+                        os.mkdir(next_path, 0o700)
+                    if is_last:
+                        fd = os.open(next_path, leaf_flags)
+                    else:
+                        st = os.lstat(next_path)
+                        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                            raise RingError(
+                                f"{label} directory must not traverse symlinks: {next_path}"
+                            ) from None
+                cur = next_path
+        if create:
+            if fd is None:
+                fd = os.open(cur, leaf_flags)
+            _check_ancestors_no_symlinks(path, label)
+            st = os.fstat(fd)
+            if st.st_mode & stat.S_ISVTX or os.path.samestat(st, os.stat("/")):
+                raise RingError(f"{label} parent must be a dedicated private directory: {path}")
+            with contextlib.suppress(FileNotFoundError):
+                if os.path.samestat(st, Path.home().stat()):
+                    raise RingError(f"{label} parent must be a dedicated private directory: {path}")
+            if st.st_uid != os.geteuid():
+                raise RingError(f"{label} parent directory is not owned by current user: {path}")
+            if st.st_mode & 0o077:
+                os.fchmod(fd, 0o700)
+    except RingError:
+        raise
+    except OSError as exc:
+        raise RingError(
+            f"Cannot open {label} directory without following symlinks: {path}: {exc}"
+        ) from exc
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _ensure_private_dir(dir_path: Path, label: str) -> None:
+    _walk_state_dir(dir_path, label, create=True)
 
 
 def _harden_ledger_files(ledger_path: Path) -> None:
@@ -524,6 +586,9 @@ def _scan_mailbox(
     Never logs message content.
     """
     if scope == "shared-root":
+        if not home_path.is_dir():
+            _log("scan error: shared mailbox root is unavailable")
+            return None, False, 1, False
         cmd = [
             notedrop_bin,
             "--home",
@@ -557,6 +622,9 @@ def _scan_mailbox(
             _log(f"scan error: failed to execute notedrop ({exc.strerror or type(exc).__name__})")
             return None, False, 1, False
 
+        if not home_path.is_dir():
+            _log("scan error: shared mailbox root disappeared during scan")
+            return None, False, 1, False
         if proc.returncode not in (0, 3):
             _log(f"scan error: notedrop inbox exited {proc.returncode}")
             return None, False, 1, False
@@ -650,13 +718,25 @@ def _scan_mailbox(
     return all_keys, not had_error, warnings_count, had_exit3
 
 
-def _batch_has_enrolled_session(
-    conn: sqlite3.Connection, batch_id: int, enrolled_set: frozenset[str]
-) -> bool:
+def _revoke_unenrolled_batches(
+    conn: sqlite3.Connection, enrolled_set: frozenset[str], now: float
+) -> None:
+    """Reconcile before ingest, even while settling, backing off or out of budget."""
     rows = conn.execute(
-        "SELECT DISTINCT session FROM seen_messages WHERE batch_id = ?", (batch_id,)
+        "SELECT id FROM batches WHERE state IN ('collecting', 'ready', 'retrying')"
     ).fetchall()
-    return any(str(row["session"]) in enrolled_set for row in rows)
+    for row in rows:
+        batch_id = int(row["id"])
+        members = conn.execute(
+            "SELECT DISTINCT session FROM seen_messages WHERE batch_id = ?", (batch_id,)
+        )
+        if not any(member["session"] in enrolled_set for member in members):
+            conn.execute(
+                "UPDATE batches SET state = 'revoked', revoked_ts = ?, next_retry_at = NULL "
+                "WHERE id = ?",
+                (now, batch_id),
+            )
+            _log(f"batch {batch_id} revoked before dispatch (no enrolled sessions remaining)")
 
 
 def _ingest_new_keys(conn: sqlite3.Connection, discovered: set[tuple[str, str]], now: float) -> int:
@@ -712,8 +792,6 @@ def _freeze_collecting_batches(
     now: float,
     settle_seconds: float,
     max_wait_seconds: float,
-    scope: str,
-    enrolled_set: frozenset[str],
 ) -> int:
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -736,17 +814,6 @@ def _freeze_collecting_batches(
             settled = (now - last_seen) >= settle_seconds
             max_waited = (now - first_seen) >= max_wait_seconds
             if not (settled or max_waited):
-                continue
-
-            if scope == "enrolled-sessions" and not _batch_has_enrolled_session(
-                conn, batch_id, enrolled_set
-            ):
-                conn.execute(
-                    "UPDATE batches SET state = 'revoked', frozen_ts = ?, revoked_ts = ? "
-                    "WHERE id = ?",
-                    (now, now, batch_id),
-                )
-                _log(f"batch {batch_id} revoked before dispatch (no enrolled sessions remaining)")
                 continue
 
             event_id = secrets.token_hex(16)
@@ -813,10 +880,15 @@ def _invoke_hook(
 def _compute_backoff(
     *, attempts: int, retry_base: float, retry_max: float, no_jitter: bool
 ) -> float:
-    raw = min(retry_max, retry_base * (2.0 ** max(0, attempts - 1)))
+    if retry_base == 0:
+        return 0.0
+    try:
+        raw = min(retry_max, math.ldexp(retry_base, max(0, attempts - 1)))
+    except OverflowError:
+        raw = retry_max
     if no_jitter or raw <= 0.0:
         return raw
-    return raw * _SYS_RNG.uniform(0.8, 1.2)
+    return min(retry_max, raw * _SYS_RNG.uniform(0.8, 1.2))
 
 
 def _dispatch_due_batches(
@@ -825,8 +897,6 @@ def _dispatch_due_batches(
     hook_argv: list[str],
     hook_timeout: float,
     hook_env: dict[str, str],
-    scope: str,
-    enrolled_set: frozenset[str],
     min_interval_seconds: float,
     max_rings_per_hour: int,
     max_attempts: int,
@@ -854,26 +924,6 @@ def _dispatch_due_batches(
         event_id = str(row["event_id"])
         attempts = int(row["attempts"])
 
-        if scope == "enrolled-sessions" and not _batch_has_enrolled_session(
-            conn, batch_id, enrolled_set
-        ):
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                conn.execute(
-                    "UPDATE batches SET state = 'revoked', revoked_ts = ?, next_retry_at = NULL "
-                    "WHERE id = ?",
-                    (now, batch_id),
-                )
-                conn.execute("COMMIT")
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
-            _log(
-                f"batch {batch_id} (event_id={event_id}) revoked before dispatch "
-                "(no enrolled sessions remaining)"
-            )
-            continue
-
         rings_last_hour, last_ring_ts = _rings_in_window(conn, now)
         if rings_last_hour >= max_rings_per_hour:
             budget_paused = True
@@ -886,74 +936,82 @@ def _dispatch_due_batches(
         if last_ring_ts is not None and 0.0 <= (now - last_ring_ts) < min_interval_seconds:
             break
 
+        # Commit the conservative outcome first. A crash can cost one attempt,
+        # but cannot erase a dispatched wake from the cooldown or hourly budget.
+        new_attempts = attempts + 1
+        park = new_attempts >= max_attempts
+        failure_state = "parked" if park else "retrying"
+        delay = _compute_backoff(
+            attempts=new_attempts,
+            retry_base=retry_base_seconds,
+            retry_max=retry_max_seconds,
+            no_jitter=no_jitter,
+        )
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            # 256 is outside the range of process exit codes. Delivery is unknown.
+            event_row = conn.execute(
+                "INSERT INTO ring_events (ring_ts, batch_id, event_id, exit_code) "
+                "VALUES (?, ?, ?, 256)",
+                (now, batch_id, event_id),
+            ).lastrowid
+            conn.execute(
+                "UPDATE batches SET state = ?, attempts = ?, parked_ts = ?, "
+                "next_retry_at = ?, last_attempt_ts = ?, last_error_code = NULL WHERE id = ?",
+                (
+                    failure_state,
+                    new_attempts,
+                    now if park else None,
+                    None if park else now + delay,
+                    now,
+                    batch_id,
+                ),
+            )
+            _set_meta(conn, {"last_ring_ts": repr(now)})
+
         rc = _invoke_hook(hook_argv, event_id, hook_timeout, hook_env)
         done_ts = time.time()
-
-        conn.execute("BEGIN IMMEDIATE")
-        try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
-                "INSERT INTO ring_events (ring_ts, batch_id, event_id, exit_code) "
-                "VALUES (?, ?, ?, ?)",
-                (done_ts, batch_id, event_id, rc),
+                "UPDATE ring_events SET ring_ts = ?, exit_code = ? WHERE id = ?",
+                (done_ts, rc, event_row),
             )
             conn.execute(
                 "DELETE FROM ring_events WHERE ring_ts < ?",
                 (done_ts - RING_RETENTION_SECONDS,),
             )
-            if rc == 0:
-                conn.execute(
-                    "UPDATE batches SET state = 'delivered', delivered_ts = ?, "
-                    "last_attempt_ts = ?, last_error_code = 0, next_retry_at = NULL "
-                    "WHERE id = ?",
-                    (done_ts, done_ts, batch_id),
-                )
-                _set_meta(conn, {"last_ring_ts": repr(done_ts)})
-                conn.execute("COMMIT")
-                if verbose:
-                    _log(f"delivered batch {batch_id} (event_id={event_id})")
-                continue
+            conn.execute(
+                "UPDATE batches SET state = ?, delivered_ts = ?, parked_ts = ?, "
+                "next_retry_at = ?, last_attempt_ts = ?, last_error_code = ? WHERE id = ?",
+                (
+                    "delivered" if rc == 0 else failure_state,
+                    done_ts if rc == 0 else None,
+                    done_ts if rc and park else None,
+                    done_ts + delay if rc and not park else None,
+                    done_ts,
+                    rc,
+                    batch_id,
+                ),
+            )
+            _set_meta(conn, {"last_ring_ts": repr(done_ts)})
 
-            new_attempts = attempts + 1
-            if new_attempts >= max_attempts:
-                conn.execute(
-                    "UPDATE batches SET state = 'parked', attempts = ?, parked_ts = ?, "
-                    "last_attempt_ts = ?, last_error_code = ?, next_retry_at = NULL "
-                    "WHERE id = ?",
-                    (new_attempts, done_ts, done_ts, rc, batch_id),
-                )
-                _set_meta(conn, {"last_ring_ts": repr(done_ts)})
-                conn.execute("COMMIT")
-                _log(
-                    f"ERROR: batch {batch_id} (event_id={event_id}) parked after "
-                    f"{new_attempts} failed attempts (last_exit={rc}); "
-                    "inspect hook target and run --replay-parked"
-                )
-            else:
-                delay = _compute_backoff(
-                    attempts=new_attempts,
-                    retry_base=retry_base_seconds,
-                    retry_max=retry_max_seconds,
-                    no_jitter=no_jitter,
-                )
-                next_retry_at = done_ts + delay
-                conn.execute(
-                    "UPDATE batches SET state = 'retrying', attempts = ?, "
-                    "next_retry_at = ?, last_attempt_ts = ?, last_error_code = ? "
-                    "WHERE id = ?",
-                    (new_attempts, next_retry_at, done_ts, rc, batch_id),
-                )
-                _set_meta(conn, {"last_ring_ts": repr(done_ts)})
-                conn.execute("COMMIT")
-                if verbose:
-                    _log(
-                        f"batch {batch_id} (event_id={event_id}) scheduled retry "
-                        f"{new_attempts}/{max_attempts} in {delay:.2f}s"
-                    )
-            # Stop dispatching further batches this cycle after a hook failure.
-            break
-        except BaseException:
-            conn.execute("ROLLBACK")
-            raise
+        if rc == 0:
+            if verbose:
+                _log(f"delivered batch {batch_id} (event_id={event_id})")
+            continue
+        if park:
+            _log(
+                f"ERROR: batch {batch_id} (event_id={event_id}) parked after "
+                f"{new_attempts} failed attempts (last_exit={rc}), "
+                "inspect hook target and run --replay-parked"
+            )
+        elif verbose:
+            _log(
+                f"batch {batch_id} (event_id={event_id}) scheduled retry "
+                f"{new_attempts}/{max_attempts} in {delay:.2f}s"
+            )
+        break
 
     return budget_paused
 
@@ -1039,7 +1097,10 @@ def _run_cycle(
     health_file: Path | None,
     verbose: bool,
 ) -> dict[str, object]:
-    enrolled_set = frozenset(sessions)
+    if scope == "enrolled-sessions":
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            _revoke_unenrolled_batches(conn, frozenset(sessions), time.time())
     discovered, scan_ok, warnings_count, _had_exit3 = _scan_mailbox(
         notedrop_bin=notedrop_bin,
         home_path=home_path,
@@ -1061,8 +1122,6 @@ def _run_cycle(
         now=time.time(),
         settle_seconds=settle_seconds,
         max_wait_seconds=max_wait_seconds,
-        scope=scope,
-        enrolled_set=enrolled_set,
     )
 
     budget_paused = _dispatch_due_batches(
@@ -1070,8 +1129,6 @@ def _run_cycle(
         hook_argv=hook_argv,
         hook_timeout=hook_timeout,
         hook_env=hook_env,
-        scope=scope,
-        enrolled_set=enrolled_set,
         min_interval_seconds=min_interval_seconds,
         max_rings_per_hour=max_rings_per_hour,
         max_attempts=max_attempts,
@@ -1227,6 +1284,7 @@ def _do_enroll(
 
 def _do_status(
     *,
+    home_path: Path,
     ledger_path: Path,
     home_sha: str,
     alias_name: str,
@@ -1271,7 +1329,9 @@ def _do_status(
         config_mismatch = enrolled and (
             stored_sha != home_sha or stored_alias != alias_name or stored_scope != scope
         )
-        last_scan_ok = meta.get("last_scan_ok", "1") == "1"
+        last_scan_ok = meta.get("last_scan_ok", "1") == "1" and (
+            scope != "shared-root" or home_path.is_dir()
+        )
         rings_last_hour = int(counts["rings_last_hour"])
         stored_paused = meta.get("budget_paused") == "1"
         budget_paused = bool(
@@ -1311,6 +1371,7 @@ def _do_status(
 
 def _do_replay_parked(
     *,
+    home_path: Path,
     ledger_path: Path,
     home_sha: str,
     alias_name: str,
@@ -1344,7 +1405,9 @@ def _do_replay_parked(
 
             _harden_ledger_files(ledger_path)
             if health_file is not None:
-                last_scan_ok = meta.get("last_scan_ok", "1") == "1"
+                last_scan_ok = meta.get("last_scan_ok", "1") == "1" and (
+                    scope != "shared-root" or home_path.is_dir()
+                )
                 raw_scan_ts = meta.get("last_scan_ts")
                 last_scan_ts = float(raw_scan_ts) if raw_scan_ts is not None else None
                 warnings_count = int(meta.get("warnings_count", "0"))
@@ -1599,6 +1662,7 @@ def _validate_and_resolve(
         kind_csv = ",".join(parts)
 
     raw_ledger = Path(args.ledger).expanduser()
+    _walk_state_dir(raw_ledger.parent, "--ledger", create=False)
     _ensure_not_symlink_or_dir(raw_ledger, "--ledger")
     home_path = canonical_path(args.home)
     ledger_path = canonical_path(raw_ledger)
@@ -1615,6 +1679,7 @@ def _validate_and_resolve(
         if not args.health_file.strip():
             raise RingError("--health-file must not be empty")
         raw_health = Path(args.health_file).expanduser()
+        _walk_state_dir(raw_health.parent, "--health-file", create=False)
         _ensure_not_symlink_or_dir(raw_health, "--health-file")
         health_path = canonical_path(raw_health)
         _ensure_not_symlink_or_dir(health_path, "--health-file")
@@ -1692,6 +1757,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.status:
             return _do_status(
+                home_path=home_path,
                 ledger_path=ledger_path,
                 home_sha=home_sha,
                 alias_name=args.alias,
@@ -1718,6 +1784,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.replay_parked:
             return _do_replay_parked(
+                home_path=home_path,
                 ledger_path=ledger_path,
                 home_sha=home_sha,
                 alias_name=args.alias,
